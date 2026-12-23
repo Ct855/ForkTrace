@@ -1,0 +1,142 @@
+{
+  "name": "forktrace",
+  "displayName": "ForkTrace",
+  "publisher": "forktrace-local",
+  "description": "本地快照、分支探索与回滚教训",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.cjs",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "forktrace.refresh",
+        "title": "刷新历史",
+        "category": "ForkTrace",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "forktrace.init",
+        "title": "初始化快照",
+        "category": "ForkTrace"
+      },
+      {
+        "command": "forktrace.snap",
+        "title": "保存快照",
+        "category": "ForkTrace",
+        "icon": "$(add)"
+      },
+      {
+        "command": "forktrace.rollback",
+        "title": "回滚并记录教训",
+        "category": "ForkTrace"
+      },
+      {
+        "command": "forktrace.branch",
+        "title": "从此处分支",
+        "category": "ForkTrace"
+      },
+      {
+        "command": "forktrace.checkout",
+        "title": "切换节点",
+        "category": "ForkTrace"
+      },
+      {
+        "command": "forktrace.pick",
+        "title": "挑取文件",
+        "category": "ForkTrace"
+      },
+      {
+        "command": "forktrace.diff",
+        "title": "查看与当前节点的差异",
+        "category": "ForkTrace"
+      },
+      {
+        "command": "forktrace.undo",
+        "title": "撤销最近的恢复或合并",
+        "category": "ForkTrace"
+      },
+      {
+        "command": "forktrace.dismiss",
+        "title": "关闭教训",
+        "category": "ForkTrace"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "forktrace.history",
+          "name": "ForkTrace · 历史与教训"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "forktrace.refresh",
+          "when": "view == forktrace.history",
+          "group": "navigation@0"
+        },
+        {
+          "command": "forktrace.snap",
+          "when": "view == forktrace.history",
+          "group": "navigation@1"
+        },
+        {
+          "command": "forktrace.init",
+          "when": "view == forktrace.history",
+          "group": "actions@2"
+        },
+        {
+          "command": "forktrace.undo",
+          "when": "view == forktrace.history",
+          "group": "actions@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "forktrace.diff",
+          "when": "view == forktrace.history && viewItem == node",
+          "group": "history@0"
+        },
+        {
+          "command": "forktrace.rollback",
+          "when": "view == forktrace.history && viewItem == node",
+          "group": "history@1"
+        },
+        {
+          "command": "forktrace.branch",
+          "when": "view == forktrace.history && viewItem == node",
+          "group": "history@2"
+        },
+        {
+          "command": "forktrace.checkout",
+          "when": "view == forktrace.history && viewItem == node",
+          "group": "history@3"
+        },
+        {
+          "command": "forktrace.pick",
+          "when": "view == forktrace.history && viewItem == node",
+          "group": "history@4"
+        },
+        {
+          "command": "forktrace.dismiss",
+          "when": "view == forktrace.history && viewItem == lesson"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>ForkTrace · 分支实验室</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f4f6f8;
+      color: #182339;
+      font:
+        14px/1.6 "Segoe UI",
+        "Microsoft YaHei",
+        sans-serif;
+      --purple: #6144d9;
+      --green: #10775d;
+      --line: #e0e5eb;
+      --muted: #66748b;
+    }
+    header {
+      background: #151d31;
+      color: white;
+    }
+    header > div,
+    main {
+      max-width: 1200px;
+      padding: 0 34px;
+      margin: auto;
+    }
+    header > div,
+    .row,
+    .spread,
+    .tabs,
+    .file,
+    .logo,
+    .badge {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .spread,
+    header > div {
+      justify-content: space-between;
+    }
+    .logo {
+      font: 700 22px/1 "Segoe UI";
+      letter-spacing: -0.5px;
+    }
+    header > div {
+      height: 70px;
+    }
+    header small {
+      font-size: 13px;
+      color: #ccd0de;
+    }
+    header .project {
+      margin-left: 16px;
+      padding-left: 25px;
+      border-left: 1px solid #3b4355;
+      font:
+        14px Consolas,
+        monospace;
+      color: #dce0ee;
+    }
+    button {
+      cursor: pointer;
+      color: inherit;
+      font: inherit;
+      border: 1px solid var(--line);
+      background: white;
+      padding: 9px 16px;
+      border-radius: 8px;
+      font-weight: 600;
+      transition: 0.18s;
+    }
+    button:hover {
+      border-color: #917feb;
+      background: #f6f3ff;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+    h1,
+    h2,
+    h3,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: 28px;
+      letter-spacing: -0.6px;
+    }
+    h2 {
+      font-size: 16px;
+    }
+    h3 {
+      font-size: 17px;
+    }
+    .muted,
+    small {
+      color: var(--muted);
+    }
+    .top {
+      margin: 28px 0 20px;
+    }
+    .top p {
+      margin-top: 5px;
+    }
+    .card {
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: white;
+      box-shadow: 0 2px 4px #10203a04;
+      overflow: hidden;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 35% 1fr;
+      gap: 20px;
+    }
+    .bar {
+      padding: 18px 22px;
+      border-bottom: 1px solid var(--line);
+      min-height: 64px;
+    }
+    .badge {
+      font-size: 12px;
+      color: var(--purple);
+      background: #f0edff;
+      padding: 4px 10px;
+      border-radius: 6px;
+      gap: 6px;
+      font-weight: 600;
+    }
+    .green {
+      color: var(--green);
+      background: #e4f7ef;
+    }
+    .red {
+      color: #bd463d;
+      background: #fff0ea;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 100%;
+      background: currentColor;
+      display: inline-block;
+    }
+    #graph {
+      padding: 12px 17px 10px;
+      min-height: 348px;
+    }
+    .node {
+      height: 65px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      position: relative;
+    }
+    .node svg {
+      width: 62px;
+      height: 65px;
+      flex-shrink: 0;
+    }
+    .node b {
+      font-size: 14px;
+    }
+    .node small {
+      font:
+        12px Consolas,
+        monospace;
+      display: block;
+      margin-top: 4px;
+    }
+    .node .badge {
+      margin-left: auto;
+      flex-shrink: 0;
+    }
+    .node.current b {
+      color: var(--purple);
+    }
+    .foot {
+      padding: 13px 22px;
+      background: #fafbfc;
+      border-top: 1px solid var(--line);
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .tabs {
+      gap: 0;
+      background: #fafbfc;
+      border-bottom: 1px solid var(--line);
+      padding: 0 12px;
+    }
+    .tabs button {
+      font:
+        14px/1.5 Consolas,
+        monospace;
+      padding: 12px 16px;
+      border: 0;
+      border-radius: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+    .tabs button.active {
+      color: var(--purple);
+      border-color: var(--purple);
+      font-weight: bold;
+    }
+    .tabs button:last-child {
+      margin-left: auto;
+      font-family: inherit;
+      font-size: 13px;
+    }
+    .code {
+      padding: 16px 0;
+      background: #1a2236;
+      color: #e2e7f6;
+      min-height: 221px;
+      overflow: auto;
+      font:
+        14px/1.95 Consolas,
+        monospace;
+      tab-size: 2;
+    }
+    .code div {
+      white-space: pre;
+      width: max-content;
+      min-width: 100%;
+      padding-right: 15px;
+    }
+    .code i {
+      display: inline-block;
+      width: 48px;
+      color: #8794ae;
+      text-align: right;
+      padding-right: 20px;
+      font-style: normal;
+      user-select: none;
+    }
+    .code .plus {
+      color: #96ebce;
+      background: #21433f;
+    }
+    .code .minus {
+      color: #ffc3bd;
+      background: #493042;
+    }
+    .code .str {
+      color: #b9dfb7;
+    }
+    .code .kw {
+      color: #bcacff;
+    }
+    .tests {
+      padding: 14px 22px;
+    }
+    .tests span {
+      font-size: 13px;
+      margin-right: 14px;
+      display: inline-block;
+    }
+    .tests .spread {
+      margin-bottom: 10px;
+    }
+    .pass {
+      color: var(--green);
+    }
+    .fail {
+      color: #c24538;
+    }
+    .action {
+      padding: 21px 24px;
+      margin: 18px 0;
+      background: linear-gradient(105deg, #fff 15%, #f1efff);
+      border-color: #ddd9f6;
+      gap: 18px;
+    }
+    .action p {
+      color: #53617a;
+      font-size: 14px;
+      margin-top: 4px;
+    }
+    .primary {
+      color: white;
+      background: var(--purple);
+      border: 0;
+      padding: 12px 22px;
+      white-space: nowrap;
+      box-shadow: 0 4px 9px #6144d929;
+    }
+    .primary:hover {
+      background: #5133c7;
+    }
+    .number {
+      color: var(--purple);
+      font: 700 13px Consolas;
+      letter-spacing: 1px;
+      margin-right: 12px;
+    }
+    .lesson {
+      padding: 19px 23px;
+      margin-bottom: 20px;
+    }
+    .lesson p {
+      margin-top: 7px;
+      color: #4b5870;
+    }
+    .lesson small {
+      font-size: 12px;
+    }
+    .hint {
+      font-size: 12px;
+      color: var(--muted);
+      padding-bottom: 24px;
+    }
+    #error {
+      color: #b03030;
+    }
+    .mini {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--muted);
+    }
+    @media (max-width: 920px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+      .grid > * {
+        min-width: 0;
+      }
+      #graph {
+        min-height: 0;
+      }
+      main,
+      header > div {
+        padding: 0 15px;
+      }
+      .action {
+        flex-wrap: wrap;
+      }
+      .node {
+        height: 65px;
+      }
+      h1 {
+        font-size: 22px;
+      }
+      header .project {
+        display: none;
+      }
+      .bar {
+        padding: 15px;
+      }
+      .tabs {
+        padding: 0;
+      }
+      .tabs button {
+        padding: 11px;
+      }
+      .top {
+        flex-wrap: wrap;
+      }
+      .code {
+        font-size: 12px;
+      }
+      .tests span {
+        margin-right: 10px;
+      }
+      header small {
+        font-size: 11px;
+      }
+    }
+  </style>
+  <header>
+    <div>
+      <div class="row">
+        <div class="logo">
+          <svg
+            width="33"
+            height="36"
+            viewBox="0 0 36 36"
+            fill="none"
+            stroke="#b6a6ff"
+            stroke-width="3.5"
+          >
+            <path d="M9 9v19M9 23C9 15 27 22 27 9" />
+            <circle cx="9" cy="7" r="4" />
+            <circle cx="27" cy="7" r="4" />
+            <circle cx="9" cy="29" r="4" stroke="#80e4bb" /></svg
+          >ForkTrace
+        </div>
+        <span class="project">auth-demo / login</span>
+      </div>
+      <small
+        ><i class="dot" style="color: #80e4bb"></i>　本地演示　·　v0.1.0</small
+      >
+    </div>
+  </header>
+  <main>
+    <div class="spread top">
+      <div>
+        <h1>找回失败分支里的好代码</h1>
+        <p class="muted">保留修好的鉴权逻辑，只取回登录页文案。</p>
+      </div>
+      <button id="replay">↻　从故障开始演练</button>
+    </div>
+    <div id="error" role="alert"></div>
+    <div class="grid">
+      <section class="card">
+        <div class="bar spread">
+          <h2>分支历史</h2>
+          <span class="badge" id="branch">加载中</span>
+        </div>
+        <div id="graph"></div>
+        <div class="foot spread">
+          <span id="backups"></span><span>实线为历史 · 虚线为挑取</span>
+        </div>
+      </section>
+      <section class="card">
+        <div class="bar spread">
+          <h2 id="title">工作区文件</h2>
+          <span id="current" class="mini"></span>
+        </div>
+        <div class="tabs">
+          <button class="active">login.js</button><button>auth.js</button
+          ><button>对比起点</button>
+        </div>
+        <div id="code" class="code"></div>
+        <div class="tests">
+          <div class="spread">
+            <h2>路由测试</h2>
+            <b id="total" class="badge"></b>
+          </div>
+          <div id="checks"></div>
+        </div>
+      </section>
+    </div>
+    <div class="card spread action">
+      <div>
+        <h3>
+          <span class="number" id="num"></span
+          ><span id="step">正在准备示例仓库…</span>
+        </h3>
+        <p id="desc"></p>
+      </div>
+      <button class="primary" id="next" disabled>请稍候</button>
+    </div>
+    <div class="lesson card">
+      <div class="spread">
+        <h2>回滚教训</h2>
+        <small id="lessonId"></small>
+      </div>
+      <p id="lesson"></p>
+    </div>
+    <div class="hint">
+      演示只操作临时目录中的 3 个示例文件。每一步都调用本地 Git 与
+      SQLite，重新演练会保留历史备份。
+    </div>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let s,
+      tab = 0;
+    const steps = [
+      [
+        "鉴权收紧后，登录页被拦截",
+        "回滚到「接入登录页面」，新建修复分支，并记录这次 401 故障。",
+        "回滚并记录教训",
+      ],
+      [
+        "回滚成功，已切换到修复分支",
+        "接下来单独修改 auth.js，为公共路由保留匿名访问，并创建快照。",
+        "修复并保存快照",
+      ],
+      [
+        "修复已通过测试，取回文案",
+        "仅从故障节点挑取 login.js。当前 auth.js 会保持原样。",
+        "挑取 login.js　→",
+      ],
+      [
+        "挑取完成，登录文案已恢复",
+        "登录页现在显示「欢迎回来」。切换到 auth.js 可检查鉴权代码，或撤销这次挑取。",
+        "撤销本次挑取",
+      ],
+    ];
+    const esc = (x) =>
+      x
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+    function code() {
+      document
+        .querySelectorAll(".tabs button")
+        .forEach((b, i) => b.classList.toggle("active", i === tab));
+      let file = tab ? "auth.js" : "login.js",
+        lines = [];
+      const preview = s.stage === 2 && tab === 0;
+      $("title").textContent =
+        tab === 2
+          ? "当前节点相对起点的变更"
+          : preview
+            ? "挑取预览 · login.js"
+            : "工作区文件";
+      if (tab === 2) lines = (s.diff || "暂无变更").trimEnd().split("\n");
+      else if (preview) {
+        const a = s.files[file].trimEnd().split("\n"),
+          b = s.source[file].split("\n");
+        lines = [
+          a[0],
+          ...a.slice(1, -1).map((x) => "- " + x),
+          ...b.slice(1, -1).map((x) => "+ " + x),
+          a.at(-1),
+        ];
+      } else lines = s.files[file].trimEnd().split("\n");
+      $("code").innerHTML = lines
+        .map(
+          (l, i) =>
+            '<div class="' +
+            (l.startsWith("+") ? "plus" : l.startsWith("-") ? "minus" : "") +
+            '"><i>' +
+            (i + 1) +
+            "</i>" +
+            esc(l).replace(
+              /("[^"]*"|\b(?:export|function|return|const)\b)/g,
+              (x) =>
+                '<span class="' +
+                (x.startsWith('"') ? "str" : "kw") +
+                '">' +
+                x +
+                "</span>",
+            ) +
+            "</div>",
+        )
+        .join("");
+    }
+    function draw() {
+      const label = [
+        "初始状态",
+        "接入登录页面",
+        "收紧鉴权，改进文案",
+        "修复公共路由",
+        "取回登录文案",
+      ];
+      $("branch").textContent = s.branch;
+      $("current").textContent = "# " + s.current.slice(0, 7);
+      $("backups").textContent = s.backup + " 个操作前备份";
+      $("graph").innerHTML = s.nodes
+        .map((n, i) => {
+          const current = n.id === s.current,
+            failed = i === 2,
+            x = i >= 3 ? 48 : 16,
+            c = failed ? "#d86651" : current || i >= 3 ? "#6144d9" : "#94a4bc";
+          let line = [
+            "M16 33V66",
+            "M16 0V66",
+            "M16 0V33",
+            "M48 0V33",
+            "M48 0V33",
+          ][i];
+          if (i === 1 && s.stage > 0) line += " M16 33Q16 49 32 49T48 66";
+          if (i === 2 && s.stage >= 2) line += " M48 0V66";
+          if (i === 3 && s.stage === 3) line += " M48 33V66";
+          let dotted =
+            s.stage === 3 && i >= 2
+              ? '<path stroke="#9e90e2" stroke-dasharray="4 4" d="' +
+                ["M16 33V66", "M16 0V66", "M16 0Q16 33 48 33"][i - 2] +
+                '"/>'
+              : "";
+          return (
+            '<div class="node ' +
+            (current ? "current" : "") +
+            '"><svg viewBox="0 0 62 65" fill="none" stroke-width="2"><path stroke="#bac3d4" d="' +
+            line +
+            '"/>' +
+            dotted +
+            (current
+              ? '<circle cx="' + x + '" cy="33" r="13" fill="#eee9ff"/>'
+              : "") +
+            '<circle cx="' +
+            x +
+            '" cy="33" r="6" fill="white" stroke="' +
+            c +
+            '" stroke-width="3"/></svg><div><b>' +
+            label[i] +
+            "</b><small>" +
+            n.id.slice(0, 7) +
+            " · " +
+            n.branch +
+            "</small></div>" +
+            (failed
+              ? '<span class="badge red">401</span>'
+              : current
+                ? '<span class="badge">当前</span>'
+                : "") +
+            "</div>"
+          );
+        })
+        .join("");
+      const passed = s.tests.filter(Boolean).length;
+      $("total").className = "badge " + (passed === 3 ? "green" : "red");
+      $("total").textContent = passed + " / 3 通过";
+      $("checks").innerHTML = s.tests
+        .map(
+          (v, i) =>
+            '<span class="' +
+            (v ? "pass" : "fail") +
+            '">' +
+            (v ? "✓ " : "✕ ") +
+            ["匿名访问登录页", "拦截未登录请求", "已登录访问账户"][i] +
+            "</span>",
+        )
+        .join("");
+      $("num").textContent = "0" + (s.stage + 1) + " / 04";
+      ["step", "desc", "next"].forEach(
+        (id, i) => ($(id).textContent = steps[s.stage][i]),
+      );
+      $("lessonId").textContent = s.lesson
+        ? "用户记录 · " + s.lesson.id.slice(0, 7)
+        : "暂无记录";
+      $("lesson").textContent =
+        s.lesson?.reason ||
+        "回滚后，此处会显示本次故障的现象和下一次修改时需要检查的内容。";
+      code();
+    }
+    async function load(action) {
+      $("error").textContent = "";
+      $("replay").disabled = $("next").disabled = true;
+      $("next").textContent = "处理中…";
+      try {
+        const res = await fetch(action, {
+          method: "POST",
+          headers: { "X-Demo": "1" },
+        });
+        const data = await res.json();
+        if (!res.ok) throw Error(data.error || "请刷新页面");
+        s = data;
+        tab = s.stage === 0 || s.stage === 1 ? 1 : 0;
+        draw();
+      } catch (e) {
+        $("error").textContent = e.message;
+        $("next").textContent = "刷新状态";
+      } finally {
+        $("replay").disabled = $("next").disabled = false;
+      }
+    }
+    $("next").onclick = () =>
+      load($("error").textContent ? "state" : "next-" + s.stage);
+    $("replay").onclick = () => load("replay");
+    document.querySelectorAll(".tabs button").forEach(
+      (b, i) =>
+        (b.onclick = () => {
+          tab = i;
+          code();
+        }),
+    );
+    load("state");
+  </script>
+</html>

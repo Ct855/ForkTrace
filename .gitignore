@@ -1,0 +1,27 @@
+node_modules/
+dist/
+*.vsix
+*.log
+.demo/
+*.png
+coverage/
+packages/vscode-extension/out/
+
+# Local machine configuration, runtime state and release archives
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.bak-forktrace-*
+*.zip
+*.tgz
+.forktrace/
+.dsh/
+integrations/shared/mcp.local.json
+active.json

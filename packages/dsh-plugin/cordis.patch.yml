@@ -1,0 +1,7 @@
+# ForkTrace DeepSeek Harness 对话与文件同步分叉插件
+- insert:
+    - id: forktrace-branch
+      name: forktrace-dsh-plugin
+      config:
+        enabled: true
+        autoSnapshotOnTurnEnd: true
