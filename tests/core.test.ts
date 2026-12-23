@@ -162,12 +162,17 @@ test("批量保存 500 个文件及跨进程串行化", async () => {
   const exec = (await import("node:util")).promisify(
     (await import("node:child_process")).execFile,
   );
+  const worker = `
+    import { ForkTrace } from "./packages/dsh-plugin/lib/core.bundle.mjs";
+    const ft = new ForkTrace(process.argv[1], process.argv[2]);
+    try { ft.checkpoint(process.argv[3]); } finally { ft.close(); }
+  `;
   await Promise.all(
     ["one", "two"].map((label) =>
       exec(
         process.execPath,
-        ["dist/cli/src/index.js", "-w", dir, "snap", label],
-        { env: { ...process.env, FORKTRACE_HOME: base }, windowsHide: true },
+        ["--input-type=module", "-e", worker, dir, base, label],
+        { windowsHide: true },
       ),
     ),
   );

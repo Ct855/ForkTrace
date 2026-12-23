@@ -1,7 +1,7 @@
 {
   "name": "forktrace-dsh-plugin",
-  "version": "0.4.7",
-  "description": "DeepSeek Harness 原生对话与文件同步分叉插件：在每条 AI 回复下方一键分叉历史对话与对应轮次的工作区文件到新分支对话。",
+  "version": "0.4.8",
+  "description": "DeepSeek Harness 专用插件。在 AI 回复下分叉对话与工作区文件，支持按轮次回溯、归档、挑回修改及撤销。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -47,5 +47,11 @@
   "engines": {
     "node": ">=22.13.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ct855/ForkTrace.git",
+    "directory": "packages/dsh-plugin"
+  },
+  "homepage": "https://github.com/Ct855/ForkTrace"
 }

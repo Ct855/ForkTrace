@@ -132,7 +132,7 @@ function main() {
   console.log(`- 配置备份: ${backupPath}`);
   console.log(`- 依赖项: ${pkgName} -> ${relSpec}`);
   console.log(`- 模块链接: ${nodeModuleLink} -> ${pluginDir}`);
-  console.log("请完全退出并重新启动 DeepSeek Harness，在任意 AI 回复下方点击「分支」按钮即可使用。");
+  console.log("请完全退出并重新启动 DeepSeek Harness，在任意 AI 回复下方点击「分支+文件」按钮即可使用。");
 }
 
 main();

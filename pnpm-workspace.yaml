@@ -1,7 +1,5 @@
 packages:
-  - packages/*
+  - packages/core
+  - packages/dsh-plugin
 allowBuilds:
   esbuild: true
-
-  '@vscode/vsce-sign': false
-  keytar: false

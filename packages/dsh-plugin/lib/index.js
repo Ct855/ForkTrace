@@ -228,7 +228,7 @@ export function apply(ctx, config = {}) {
           sendJson(response, 200, {
             ok: true,
             plugin: name,
-            version: "0.4.7",
+            version: "0.4.8",
             autoSnapshot,
             home: store.home,
             maxFileSizeBytes: store.largeCas.maxBytes,

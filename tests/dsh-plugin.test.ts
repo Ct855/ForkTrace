@@ -837,10 +837,10 @@ describe("forktrace-dsh-plugin 1 GB streaming FastCDC large files", () => {
     applyDshPlugin(host.ctx, { enabled: true, autoSnapshotOnTurnEnd: true, home });
 
     try {
-      // Status reports v0.4.7 and 1 GB hard cap
+      // Status reports v0.4.8 and 1 GB hard cap
       const statusRes = await host.callRoute("GET", "/dsh-forktrace/status");
       expect(statusRes.status).toBe(200);
-      expect(statusRes.body.version).toBe("0.4.7");
+      expect(statusRes.body.version).toBe("0.4.8");
       expect(statusRes.body.maxFileSizeBytes).toBe(1024 * 1024 * 1024);
 
       // Turn 1: snapshot captures both notes.txt and 6.5 MB dataset.bin (v1)

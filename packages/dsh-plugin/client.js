@@ -1833,7 +1833,7 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
     function PluginInfoCard({ view } = {}) {
       ensureStyle();
       if (view === "summary") {
-        return h("span", null, "ForkTrace 对话+文件分支 · v0.4.7");
+        return h("span", null, "ForkTrace · DeepSeek Harness 对话与文件分支 · v0.4.8");
       }
       return h(
         "div",

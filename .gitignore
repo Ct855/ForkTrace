@@ -1,16 +1,9 @@
 node_modules/
 dist/
-*.vsix
-*.log
-.demo/
-*.png
 coverage/
-packages/vscode-extension/out/
-
-# Local machine configuration, runtime state and release archives
+*.log
 .env
 .env.*
-!.env.example
 *.pem
 *.key
 *.pfx
@@ -23,5 +16,3 @@ packages/vscode-extension/out/
 *.tgz
 .forktrace/
 .dsh/
-integrations/shared/mcp.local.json
-active.json

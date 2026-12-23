@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "forktrace": {
-      "command": "node",
-      "args": ["D:/path/to/ForkTrace/integrations/shared/stdio.mjs"]
-    }
-  }
-}
