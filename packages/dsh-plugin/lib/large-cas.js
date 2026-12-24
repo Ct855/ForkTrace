@@ -428,6 +428,7 @@ export class LargeCasPool {
     this.chunksDir = path.join(this.rootDir, "chunks");
     this.manifestsDir = path.join(this.rootDir, "manifests");
     this.inflightDir = path.join(this.rootDir, "inflight");
+    this.coldIndexPath = path.join(this.rootDir, "cold-chunks.json");
     this.verifiedPayloads = new Map();
     this.minBytes = minBytes;
     this.maxBytes = maxBytes;
@@ -482,6 +483,64 @@ export class LargeCasPool {
     } finally {
       this.#maintenance = null;
       gate.close();
+    }
+  }
+
+  async withMaintenanceAsync(run) {
+    const gate = this.#tryGate(true);
+    if (!gate) return null;
+    const token = Symbol();
+    try {
+      if (this.hasActiveWrites()) return null;
+      this.#maintenance = token;
+      return await run(token);
+    } finally {
+      if (this.#maintenance === token) this.#maintenance = null;
+      gate.close();
+    }
+  }
+
+  #readColdIndex() {
+    const map = new Map();
+    try {
+      if (!fs.existsSync(this.coldIndexPath)) return map;
+      const parsed = JSON.parse(fs.readFileSync(this.coldIndexPath, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        for (const [id, val] of Object.entries(parsed)) {
+          if (
+            /^[0-9a-f]{64}$/.test(id) &&
+            val &&
+            Number.isInteger(val.level) &&
+            Number.isInteger(val.size) &&
+            val.size >= 5
+          ) {
+            map.set(id, { level: val.level, size: val.size });
+          }
+        }
+      }
+    } catch {
+      /* rebuild cold index lazily on corruption */
+    }
+    return map;
+  }
+
+  #writeColdIndex(map) {
+    try {
+      const obj = {};
+      for (const [id, val] of map) obj[id] = val;
+      const tmp = `${this.coldIndexPath}.${randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(obj), { flag: "wx", mode: 0o600 });
+        fs.renameSync(tmp, this.coldIndexPath);
+      } finally {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* non-fatal cache persistence */
     }
   }
 
@@ -1200,6 +1259,7 @@ export class LargeCasPool {
       }
     }
 
+    const removedChunkIds = [];
     if (fs.existsSync(this.chunksDir)) {
       for (const fan of fs.readdirSync(this.chunksDir)) {
         if (!/^[0-9a-f]{2}$/.test(fan)) continue;
@@ -1213,6 +1273,7 @@ export class LargeCasPool {
             bytesFreed += fs.lstatSync(full).size;
             fs.unlinkSync(full);
             removedChunks += 1;
+            removedChunkIds.push(id);
           } catch {
             /* ignore */
           }
@@ -1220,20 +1281,30 @@ export class LargeCasPool {
       }
     }
 
+    if (removedChunkIds.length > 0 && fs.existsSync(this.coldIndexPath)) {
+      const coldMap = this.#readColdIndex();
+      let pruned = false;
+      for (const id of removedChunkIds) {
+        if (coldMap.delete(id)) pruned = true;
+      }
+      if (pruned) this.#writeColdIndex(coldMap);
+    }
+
     return { removedManifests, removedChunks, bytesFreed };
   }
 
   /**
    * Cold-tier recompression: upgrade compressible chunks to zstd level 6,
-   * replacing on disk ONLY when the resulting file is strictly smaller.
+   * replacing on disk ONLY when the resulting file is strictly smaller,
+   * and recording tested `(level, storedSize)` so already-cold chunks skip in O(1).
    */
   recompressColdChunks(referencedManifestHashes, targetLevel = 6, guard = null) {
     if (!guard || guard !== this.#maintenance) {
       return this.withMaintenance(token =>
         this.recompressColdChunks(referencedManifestHashes, targetLevel, token),
-      ) ?? { skipped: true, recompressedChunks: 0, bytesSaved: 0 };
+      ) ?? { skipped: true, recompressedChunks: 0, skippedColdChunks: 0, bytesSaved: 0 };
     }
-    if (!HAS_ZSTD) return { recompressedChunks: 0, bytesSaved: 0 };
+    if (!HAS_ZSTD) return { recompressedChunks: 0, skippedColdChunks: 0, bytesSaved: 0 };
     const chunkIds = new Set();
     for (const hash of referencedManifestHashes || []) {
       try {
@@ -1243,23 +1314,39 @@ export class LargeCasPool {
         /* ignore */
       }
     }
+    const coldMap = this.#readColdIndex();
+    let coldDirty = false;
     let recompressedChunks = 0;
+    let skippedColdChunks = 0;
     let bytesSaved = 0;
     for (const id of chunkIds) {
       try {
         const p = this.chunkPath(id);
-        if (!fs.existsSync(p)) continue;
+        const st = fs.lstatSync(p, { throwIfNoEntry: false });
+        if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+        const cachedCold = coldMap.get(id);
+        if (cachedCold && cachedCold.level >= targetLevel && cachedCold.size === st.size) {
+          skippedColdChunks += 1;
+          continue;
+        }
         const storedBuf = fs.readFileSync(p);
         if (storedBuf.length < 5 || !storedBuf.subarray(0, 4).equals(CHUNK_MAGIC)) continue;
         const codec = storedBuf[4];
-        // Skip raw chunks (already tested incompressible at level 1)
-        if (codec === CODEC_RAW) continue;
+        if (codec === CODEC_RAW) {
+          coldMap.set(id, { level: targetLevel, size: storedBuf.length });
+          coldDirty = true;
+          continue;
+        }
         const raw = decodeChunk(storedBuf);
         if (createHash("sha256").update(raw).digest("hex") !== id) continue;
         const tighter = zlib.zstdCompressSync(raw, {
           params: { [zlib.constants.ZSTD_c_compressionLevel]: targetLevel },
         });
-        if (5 + tighter.length + 32 >= storedBuf.length) continue;
+        if (5 + tighter.length + 32 >= storedBuf.length) {
+          coldMap.set(id, { level: targetLevel, size: storedBuf.length });
+          coldDirty = true;
+          continue;
+        }
         const header = Buffer.allocUnsafe(5);
         CHUNK_MAGIC.copy(header, 0);
         header[4] = CODEC_ZSTD;
@@ -1270,6 +1357,8 @@ export class LargeCasPool {
           fs.renameSync(tmp, p);
           recompressedChunks += 1;
           bytesSaved += storedBuf.length - nextBuf.length;
+          coldMap.set(id, { level: targetLevel, size: nextBuf.length });
+          coldDirty = true;
         } finally {
           try {
             fs.rmSync(tmp, { force: true });
@@ -1281,7 +1370,89 @@ export class LargeCasPool {
         /* non-fatal */
       }
     }
-    return { recompressedChunks, bytesSaved };
+    if (coldDirty) this.#writeColdIndex(coldMap);
+    return { recompressedChunks, skippedColdChunks, bytesSaved };
+  }
+
+  /**
+   * Async libuv-threadpool cold-tier recompression so HTTP `/compact` never blocks DSH's main event loop.
+   */
+  async recompressColdChunksAsync(referencedManifestHashes, targetLevel = 6, guard = null) {
+    if (!guard || guard !== this.#maintenance) {
+      return (await this.withMaintenanceAsync(token =>
+        this.recompressColdChunksAsync(referencedManifestHashes, targetLevel, token),
+      )) ?? { skipped: true, recompressedChunks: 0, skippedColdChunks: 0, bytesSaved: 0 };
+    }
+    if (!HAS_ZSTD || !zstdCompressAsync) {
+      return { recompressedChunks: 0, skippedColdChunks: 0, bytesSaved: 0 };
+    }
+    const chunkIds = new Set();
+    for (const hash of referencedManifestHashes || []) {
+      try {
+        const m = await this.readManifestAsync(hash);
+        for (const c of m.chunks) chunkIds.add(c.id);
+      } catch {
+        /* ignore */
+      }
+    }
+    const coldMap = this.#readColdIndex();
+    let coldDirty = false;
+    let recompressedChunks = 0;
+    let skippedColdChunks = 0;
+    let bytesSaved = 0;
+    for (const id of chunkIds) {
+      try {
+        const p = this.chunkPath(id);
+        const st = fs.lstatSync(p, { throwIfNoEntry: false });
+        if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+        const cachedCold = coldMap.get(id);
+        if (cachedCold && cachedCold.level >= targetLevel && cachedCold.size === st.size) {
+          skippedColdChunks += 1;
+          continue;
+        }
+        const storedBuf = await fs.promises.readFile(p);
+        if (storedBuf.length < 5 || !storedBuf.subarray(0, 4).equals(CHUNK_MAGIC)) continue;
+        const codec = storedBuf[4];
+        if (codec === CODEC_RAW) {
+          coldMap.set(id, { level: targetLevel, size: storedBuf.length });
+          coldDirty = true;
+          continue;
+        }
+        const raw = await decodeChunkAsync(storedBuf);
+        if (createHash("sha256").update(raw).digest("hex") !== id) continue;
+        const tighter = await zstdCompressAsync(raw, {
+          params: { [zlib.constants.ZSTD_c_compressionLevel]: targetLevel },
+        });
+        if (5 + tighter.length + 32 >= storedBuf.length) {
+          coldMap.set(id, { level: targetLevel, size: storedBuf.length });
+          coldDirty = true;
+          continue;
+        }
+        const header = Buffer.allocUnsafe(5);
+        CHUNK_MAGIC.copy(header, 0);
+        header[4] = CODEC_ZSTD;
+        const nextBuf = Buffer.concat([header, tighter]);
+        const tmp = path.join(path.dirname(p), `.ft-recomp-${randomUUID()}`);
+        try {
+          await fs.promises.writeFile(tmp, nextBuf, { flag: "wx", mode: 0o600 });
+          await fs.promises.rename(tmp, p);
+          recompressedChunks += 1;
+          bytesSaved += storedBuf.length - nextBuf.length;
+          coldMap.set(id, { level: targetLevel, size: nextBuf.length });
+          coldDirty = true;
+        } finally {
+          try {
+            await fs.promises.rm(tmp, { force: true });
+          } catch {
+            /* ignore */
+          }
+        }
+      } catch {
+        /* non-fatal */
+      }
+    }
+    if (coldDirty) this.#writeColdIndex(coldMap);
+    return { recompressedChunks, skippedColdChunks, bytesSaved };
   }
 
   stats() {

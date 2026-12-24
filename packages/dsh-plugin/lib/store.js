@@ -131,6 +131,36 @@ function checkFastOrFull(file, expectedHash, expectedId = null, trustedStamp = n
   return checkVersion(file, expectedHash, expectedId);
 }
 
+function filesEqualBoundedSync(fileA, fileB) {
+  const stA = fs.lstatSync(fileA, { bigint: true });
+  const stB = fs.lstatSync(fileB, { bigint: true });
+  if (!stA.isFile() || !stB.isFile() || stA.isSymbolicLink() || stB.isSymbolicLink()) return false;
+  if (stA.size !== stB.size) return false;
+  if (stA.size === 0n) return true;
+  const chunkLen = Number(stA.size > 1048576n ? 1048576n : stA.size);
+  const bufA = Buffer.allocUnsafe(chunkLen);
+  const bufB = Buffer.allocUnsafe(chunkLen);
+  const fdA = fs.openSync(fileA, "r");
+  let fdB = null;
+  try {
+    fdB = fs.openSync(fileB, "r");
+    let pos = 0;
+    const total = Number(stA.size);
+    while (pos < total) {
+      const toRead = Math.min(chunkLen, total - pos);
+      const nA = fs.readSync(fdA, bufA, 0, toRead, pos);
+      const nB = fs.readSync(fdB, bufB, 0, toRead, pos);
+      if (nA !== nB || nA <= 0) return false;
+      if (!bufA.subarray(0, nA).equals(bufB.subarray(0, nB))) return false;
+      pos += nA;
+    }
+    return true;
+  } finally {
+    fs.closeSync(fdA);
+    if (fdB !== null) fs.closeSync(fdB);
+  }
+}
+
 async function verifyFileHashAsync(
   file,
   expectedHash,
@@ -1564,8 +1594,12 @@ export class BranchIndexStore {
     try {
       try {
         if (sourceNodeId) {
+          let saved = null;
           if (parentSessionId && Number.isSafeInteger(sourceTurnSeq)) {
-            const saved = this.db.prepare("SELECT node_id, consistency, cwd FROM turn_snapshots WHERE session_id=? AND seq=?")
+            saved = this.db
+              .prepare(
+                "SELECT session_id, seq, cwd, project_id, node_id, sha, consistency FROM turn_snapshots WHERE session_id=? AND seq=?",
+              )
               .get(parentSessionId, sourceTurnSeq);
             if (!saved || saved.node_id !== sourceNodeId || saved.consistency === "dirty" ||
                 directoryKey(saved.cwd) !== directoryKey(sourceCwd)) {
@@ -1577,8 +1611,32 @@ export class BranchIndexStore {
             for (const entry of largeEntries) {
               this.largeCas.verifyManifestChunks(entry.manifestHash, entry.fileSha256, entry.size);
             }
+          } else if (parentSessionId) {
+            const candidate = this.db
+              .prepare(
+                "SELECT session_id, seq, cwd, project_id, node_id, sha, consistency FROM turn_snapshots WHERE session_id=? AND node_id=? AND consistency != 'dirty' ORDER BY seq DESC LIMIT 1",
+              )
+              .get(parentSessionId, sourceNodeId);
+            if (candidate && directoryKey(candidate.cwd) === directoryKey(sourceCwd)) {
+              saved = candidate;
+            }
           }
-          exported = srcFt.exportSnapshot(targetDir, sourceNodeId, exportOptions);
+          try {
+            exported = srcFt.exportSnapshot(targetDir, sourceNodeId, exportOptions);
+          } catch (exportErr) {
+            const msg = exportErr?.message || String(exportErr);
+            if (!saved?.sha || !/未找到节点|ERR_PROJECT_MISMATCH/.test(msg)) {
+              throw exportErr;
+            }
+            exported = this.exportDetachedTurnSnapshot({
+              saved,
+              sourceRoot: srcFt.root,
+              sourceSnapHome,
+              targetDir: resolvedTarget,
+              targetExistedBefore,
+              exportOptions,
+            });
+          }
         } else {
           const liveLarge = await this.withPoolWriteLock("materializeLiveLarge", (lease) =>
             this.ingestWorkspaceLargeFiles(srcFt.root, { lease }),
@@ -2009,6 +2067,12 @@ export class BranchIndexStore {
   resolveForks(match, limit = Infinity) {
     const seen = new Set();
     const result = [];
+    const sessionsWithTurns = new Set(
+      this.db
+        .prepare("SELECT DISTINCT session_id FROM turn_snapshots WHERE consistency != 'dirty'")
+        .all()
+        .map((r) => r.session_id),
+    );
     for (const row of this.forkRows()) {
       const dir = row.snapshot_mode === "memory-only" ? null : row.target_cwd;
       const key = dir && directoryKey(dir);
@@ -2039,10 +2103,19 @@ export class BranchIndexStore {
         }
       }
       const actualDiskBytes = !issue && dir && fs.existsSync(dir) ? measureDirBytes(dir) : 0;
+      const canRebuild =
+        row.snapshot_mode !== "memory-only" &&
+        Boolean(
+          row.frozen_sha ||
+            row.last_coherent_sha ||
+            row.base_sha ||
+            sessionsWithTurns.has(row.child_session_id),
+        );
       result.push({
         ...row,
         issue,
         superseded: Boolean(duplicate),
+        can_rebuild: canRebuild,
         currentDiskBytes: !issue && dir && row.status !== "frozen" ? actualDiskBytes : 0,
         frozenResidualBytes: !issue && dir && row.status === "frozen" ? actualDiskBytes : 0,
         actualDiskBytes,
@@ -2128,11 +2201,11 @@ export class BranchIndexStore {
       // Ensure final snapshot objects are safely delta-packed into shared CAS pool BEFORE deleting files
       const branchShadowGit = path.join(ft.storage, "shadow.git");
       await this.cas.compactRepoAsync(branchShadowGit);
-      const gitVerified = this.cas.verifyCommitTree(finalNode.sha, branchShadowGit);
+      const gitVerified = await this.cas.verifyCommitTreeAsync(finalNode.sha, branchShadowGit);
       if (!gitVerified.ok) throw new Error("ERR_SNAPSHOT_CORRUPT " + gitVerified.error);
 
       if (baselineSmallPaths.length === 0 && rec.base_sha) {
-        const verifiedBase = this.cas.verifyCommitTree(rec.base_sha, branchShadowGit);
+        const verifiedBase = await this.cas.verifyCommitTreeAsync(rec.base_sha, branchShadowGit);
         if (verifiedBase.ok) {
           baselineSmallPaths = (verifiedBase.blobs || []).map(([p]) => p);
         }
@@ -3689,10 +3762,12 @@ export class BranchIndexStore {
   }
 
   /**
-   * Acknowledge and clear a `needs_repair` cherry-pick / undo transaction ONLY after
-   * the user has safely handled and removed any leftover `.ft-orig-<txId>-*` / `.ft-pick-<txId>-*` files.
+   * Resolve a `needs_repair` cherry-pick / undo transaction:
+   * - `action === "acknowledge"` (default): mark resolved ONLY after all `.ft-orig-*` / `.ft-pick-*` artifacts are manually cleared.
+   * - `action === "restore_originals"`: safely restore preserved `.ft-orig-*` backups back to empty original paths
+   *   (refusing with `ERR_REPAIR_CONFLICT` if both exist with differing bytes) and clean `.ft-pick-*` stage files.
    */
-  resolveRepairTransaction(txId) {
+  resolveRepairTransaction(txId, { action = "acknowledge" } = {}) {
     if (!txId) throw new Error("ERR_MISSING_TX 缺少操作编号 txId");
     const op = this.db
       .prepare("SELECT * FROM cherry_pick_ops WHERE tx_id = ? AND status = 'needs_repair'")
@@ -3701,6 +3776,70 @@ export class BranchIndexStore {
       throw new Error("ERR_TX_NOT_FOUND 找不到待确认处理的中断事务：" + txId);
     }
     const items = JSON.parse(op.items_json || "[]");
+    const restoredPaths = [];
+    const cleanedArtifacts = [];
+
+    if (action === "restore_originals") {
+      const rootSt = fs.lstatSync(op.source_cwd, { throwIfNoEntry: false });
+      if (!rootSt || rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+        throw new Error("ERR_SOURCE_MISSING 原项目目录不可用：" + op.source_cwd);
+      }
+      const repairPlans = [];
+      for (const it of items) {
+        const bExists = Boolean(
+          it.backupTmpPath && fs.lstatSync(it.backupTmpPath, { throwIfNoEntry: false }),
+        );
+        const dest = checkedFile(op.source_cwd, it.path, bExists);
+        const destDir = path.dirname(dest);
+        const validateArtifact = (cand, expectedPrefix) => {
+          if (!cand) return null;
+          const resolved = path.resolve(cand);
+          if (
+            path.dirname(resolved) !== destDir ||
+            !path.basename(resolved).startsWith(expectedPrefix)
+          ) {
+            throw new Error("ERR_UNSAFE_PATH 临时文件路径不匹配：" + path.basename(resolved));
+          }
+          const st = fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false });
+          if (!st) return null;
+          if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1n) {
+            throw new Error("ERR_UNSAFE_PATH 拒绝操作非普通临时文件：" + path.basename(resolved));
+          }
+          return resolved;
+        };
+        const backupFile = validateArtifact(it.backupTmpPath, ".ft-orig-");
+        const stageFile = validateArtifact(it.stageTmpPath, ".ft-pick-");
+        const destSt = fs.lstatSync(dest, { bigint: true, throwIfNoEntry: false });
+        if (destSt && (destSt.isSymbolicLink() || !destSt.isFile() || destSt.nlink !== 1n)) {
+          throw new Error("ERR_UNSAFE_PATH 原路径不是普通文件：" + it.path);
+        }
+        const hasDest = Boolean(destSt);
+        if (backupFile && hasDest && !filesEqualBoundedSync(backupFile, dest)) {
+          throw new Error(
+            `ERR_REPAIR_CONFLICT 原路径与备份同时存在且内容不同（${it.path}），请先手动比对合并后再清除提示`,
+          );
+        }
+        repairPlans.push({ path: it.path, dest, hasDest, backupFile, stageFile });
+      }
+
+      for (const p of repairPlans) {
+        if (p.backupFile && !p.hasDest) {
+          fs.renameSync(p.backupFile, p.dest);
+          restoredPaths.push(p.path);
+        } else if (p.backupFile && p.hasDest) {
+          fs.unlinkSync(p.backupFile);
+          cleanedArtifacts.push(path.basename(p.backupFile));
+        }
+        if (p.stageFile) {
+          fs.unlinkSync(p.stageFile);
+          cleanedArtifacts.push(path.basename(p.stageFile));
+        }
+      }
+      removeCreatedDirs(op.source_cwd, JSON.parse(op.created_dirs_json || "[]"));
+    } else if (action !== "acknowledge") {
+      throw new Error("ERR_INVALID_REPAIR_ACTION 不支持的修复操作：" + action);
+    }
+
     const remaining = [];
     for (const it of items) {
       for (const candidate of [it.backupTmpPath, it.stageTmpPath]) {
@@ -3717,7 +3856,7 @@ export class BranchIndexStore {
     this.db
       .prepare("UPDATE cherry_pick_ops SET status = 'resolved' WHERE tx_id = ?")
       .run(txId);
-    return { ok: true, txId };
+    return { ok: true, txId, action, restoredPaths, cleanedArtifacts };
   }
 
   getStorageReport(sessionId = null) {
@@ -3868,11 +4007,12 @@ export class BranchIndexStore {
       const refs = this.collectReferencedLargeManifests({ pruneCache: true });
       const gcRes = this.largeCas.gc(refs, { guard });
       const recompressRes = gcRes.skipped
-        ? { recompressedChunks: 0, bytesSaved: 0 }
+        ? { recompressedChunks: 0, skippedColdChunks: 0, bytesSaved: 0 }
         : this.largeCas.recompressColdChunks(refs, 6, guard);
       const largeGc = {
         ...gcRes,
         recompressedChunks: recompressRes.recompressedChunks,
+        skippedColdChunks: recompressRes.skippedColdChunks ?? 0,
         recompressedSavedBytes: recompressRes.bytesSaved,
         totalLargeSavedBytes: gcRes.bytesFreed + recompressRes.bytesSaved,
       };
@@ -3927,7 +4067,29 @@ export class BranchIndexStore {
 
   async compactPoolAsync({ timeoutMs = 30000 } = {}) {
     await this.waitForPoolWrites(timeoutMs);
-    return this.compactPool({ rejectOnBusy: true });
+    const result = await this.largeCas.withMaintenanceAsync(async (guard) => {
+      const gitCompact = await this.cas.compactAllAsync();
+      const refs = this.collectReferencedLargeManifests({ pruneCache: true });
+      const gcRes = this.largeCas.gc(refs, { guard });
+      const recompressRes = gcRes.skipped
+        ? { recompressedChunks: 0, skippedColdChunks: 0, bytesSaved: 0 }
+        : await this.largeCas.recompressColdChunksAsync(refs, 6, guard);
+      const largeGc = {
+        ...gcRes,
+        recompressedChunks: recompressRes.recompressedChunks,
+        skippedColdChunks: recompressRes.skippedColdChunks ?? 0,
+        recompressedSavedBytes: recompressRes.bytesSaved,
+        totalLargeSavedBytes: gcRes.bytesFreed + recompressRes.bytesSaved,
+      };
+      return {
+        ...gitCompact,
+        gitCompact,
+        largeGc,
+        totalNetSavedBytes: (gitCompact.netSavedBytes ?? 0) + largeGc.totalLargeSavedBytes,
+      };
+    });
+    if (result) return result;
+    return this.busyCompaction(true);
   }
 
   /**
@@ -3946,28 +4108,19 @@ export class BranchIndexStore {
         (!idFilter || idFilter.has(r.child_session_id)),
     );
 
+    let snapshotRepos;
     const items = candidates.map((r) => {
-      const latestTurn = this.db
-        .prepare(
-          `SELECT sha FROM turn_snapshots
-           WHERE session_id = ? AND consistency != 'dirty'
-           ORDER BY created_at DESC, seq DESC LIMIT 1`,
-        )
-        .get(r.child_session_id);
-      const sha =
-        r.frozen_sha ||
-        latestTurn?.sha ||
-        r.last_coherent_sha ||
-        r.base_sha ||
-        null;
-      const shadowGit = this.findShadowGitInSnapHome(r.child_snap_home);
-      const canRebuild = sha ? this.cas.verifyCommitTree(sha, shadowGit).ok : false;
+      snapshotRepos ??= this.cas.listSnapshotRepos();
+      const plan = this.selectBranchRebuildSnapshot(r, snapshotRepos, { readOnly: true });
+      const largeOk = plan.largeEntries.every((e) =>
+        this.largeCas.hasCompleteManifest(e.manifestHash, e.fileSha256, e.size),
+      );
       return {
         childSessionId: r.child_session_id,
         branchName: r.branch_name,
         targetCwd: r.target_cwd,
         issue: r.issue || (r.superseded ? "历史记录 · 目录已由新分支使用" : null),
-        canRebuildFromSnapshot: canRebuild,
+        canRebuildFromSnapshot: Boolean(plan.sha && plan.gitOk && largeOk),
       };
     });
 
@@ -4011,6 +4164,68 @@ export class BranchIndexStore {
     };
   }
 
+  selectBranchRebuildSnapshot(raw, snapshotRepos = null, { readOnly = false } = {}) {
+    const childSessionId = raw.child_session_id;
+    let sha = null;
+    let nodeId = null;
+    let turnRow = null;
+    let largeEntries = [];
+    const useFrozen = raw.status !== "active" && Boolean(raw.frozen_sha);
+    if (useFrozen) {
+      sha = raw.frozen_sha;
+      nodeId = raw.frozen_node_id || null;
+      largeEntries = this.getLargeBranchStage(childSessionId, "frozen");
+      const hasRecordedFrozenStage =
+        Number(raw.frozen_large_recorded || 0) === 1 || raw.frozen_oversized_json !== null;
+      if (largeEntries.length === 0 && !hasRecordedFrozenStage) {
+        // Legacy pre-v0.3.1 archive compatibility fallback only
+        largeEntries = this.getLargeBranchStage(childSessionId, "base");
+      }
+    } else {
+      const latestTurn = this.db
+        .prepare(
+          `SELECT session_id, seq, cwd, project_id, node_id, sha, created_at FROM turn_snapshots
+           WHERE session_id = ? AND consistency != 'dirty'
+           ORDER BY created_at DESC, seq DESC LIMIT 1`,
+        )
+        .get(childSessionId);
+      const lastCoherentAt = Number(raw.last_coherent_at || 0);
+      if (latestTurn?.sha && latestTurn.created_at >= lastCoherentAt) {
+        sha = latestTurn.sha;
+        nodeId = latestTurn.node_id || null;
+        turnRow = latestTurn;
+        const ignore = raw.target_cwd && fs.existsSync(raw.target_cwd)
+          ? projectIgnore(raw.target_cwd)
+          : () => false;
+        largeEntries = this.getLargeTurnSnapshots(childSessionId, latestTurn.seq).filter(
+          (e) => !ignore(e.relPath),
+        );
+      } else if (raw.last_coherent_sha) {
+        sha = raw.last_coherent_sha;
+        largeEntries = this.getLargeBranchStage(childSessionId, "coherent");
+      } else {
+        sha = raw.base_sha;
+        nodeId = raw.base_node_id || null;
+        largeEntries = this.getLargeBranchStage(childSessionId, "base");
+      }
+    }
+
+    let shadowGit = this.findShadowGitInSnapHome(raw.child_snap_home);
+    let gitOk = sha ? this.cas.verifyCommitTree(sha, shadowGit, { readOnly }).ok : false;
+    if (!gitOk && sha) {
+      const repos = snapshotRepos ?? this.cas.listSnapshotRepos();
+      let storedRepo = turnRow ? this.findStoredTurnRepo(turnRow, repos) : null;
+      if (!storedRepo && raw.target_cwd) {
+        storedRepo = this.findStoredNodeRepo(raw.target_cwd, nodeId, sha, repos);
+      }
+      if (storedRepo && this.cas.verifyCommitTree(sha, storedRepo, { readOnly: true }).ok) {
+        shadowGit = storedRepo;
+        gitOk = true;
+      }
+    }
+    return { sha, largeEntries, shadowGit, gitOk };
+  }
+
   /**
    * Rebuild a missing, replaced, or needs_repair branch directory cleanly from its
    * latest verified snapshot (`frozen_sha` or `base_sha`) + FastCDC large-file manifests.
@@ -4030,49 +4245,14 @@ export class BranchIndexStore {
       this.cas.compactRepo(oldShadowGit);
     }
 
-    // Select ONE coherent (sha, largeEntries) snapshot pair so small and large files never mix turns!
-    let sha = null;
-    let largeEntries = [];
-    const useFrozen = raw.status !== "active" && Boolean(raw.frozen_sha);
-    if (useFrozen) {
-      sha = raw.frozen_sha;
-      largeEntries = this.getLargeBranchStage(childSessionId, "frozen");
-      const hasRecordedFrozenStage =
-        Number(raw.frozen_large_recorded || 0) === 1 || raw.frozen_oversized_json !== null;
-      if (largeEntries.length === 0 && !hasRecordedFrozenStage) {
-        // Legacy pre-v0.3.1 archive compatibility fallback only
-        largeEntries = this.getLargeBranchStage(childSessionId, "base");
-      }
-    } else {
-      const latestTurn = this.db
-        .prepare(
-          `SELECT seq, sha, created_at FROM turn_snapshots
-           WHERE session_id = ? AND consistency != 'dirty'
-           ORDER BY created_at DESC, seq DESC LIMIT 1`,
-        )
-        .get(childSessionId);
-      const lastCoherentAt = Number(raw.last_coherent_at || 0);
-      if (latestTurn?.sha && latestTurn.created_at >= lastCoherentAt) {
-        sha = latestTurn.sha;
-        const ignore = raw.target_cwd && fs.existsSync(raw.target_cwd)
-          ? projectIgnore(raw.target_cwd)
-          : () => false;
-        largeEntries = this.getLargeTurnSnapshots(childSessionId, latestTurn.seq).filter(
-          (e) => !ignore(e.relPath),
-        );
-      } else if (raw.last_coherent_sha) {
-        sha = raw.last_coherent_sha;
-        largeEntries = this.getLargeBranchStage(childSessionId, "coherent");
-      } else {
-        sha = raw.base_sha;
-        largeEntries = this.getLargeBranchStage(childSessionId, "base");
-      }
-    }
-
+    const { sha, largeEntries, shadowGit } = this.selectBranchRebuildSnapshot(raw);
     if (!sha) {
       throw new Error("ERR_SNAPSHOT_UNAVAILABLE 该分支缺少可重建的快照哈希");
     }
-    const smallFiles = this.cas.readCommitFiles(sha, oldShadowGit);
+    if (shadowGit && shadowGit !== oldShadowGit) {
+      this.cas.compactRepo(shadowGit);
+    }
+    const smallFiles = this.cas.readCommitFiles(sha, shadowGit);
     for (const entry of largeEntries) {
       const check = await this.largeCas.restoreToHandleAsync(entry.manifestHash, null);
       if (check.fileSha256 !== entry.fileSha256) {
@@ -4236,6 +4416,218 @@ export class BranchIndexStore {
     };
   }
 
+  // Earlier versions stored a project directly under home/workspaces/<path digest>.
+  // After deletion or recreation the current directory identity no longer locates
+  // its old ledger. Only trust a ledger bound to this exact project, node and SHA.
+  inspectStoredRepoCandidates(cwdPath, snapshotRepos) {
+    const cwd = path.resolve(cwdPath);
+    const digest = createHash("sha256")
+      .update(process.platform === "win32" ? cwd.toLowerCase() : cwd)
+      .digest("hex");
+    return [
+      ...new Set([
+        path.join(this.home, "workspaces", digest, "shadow.git"),
+        path.join(this.home, "w", digest.slice(0, 16), "shadow.git"),
+        ...snapshotRepos.filter((repo) => {
+          const key = path.basename(path.dirname(repo));
+          return key === digest || key === digest.slice(0, 16);
+        }),
+      ]),
+    ];
+  }
+
+  readVerifiedLedgerState(repo) {
+    let ledger;
+    try {
+      let dir = this.home;
+      const safe = path
+        .relative(this.home, repo)
+        .split(path.sep)
+        .every((part) => {
+          dir = path.join(dir, part);
+          const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+          return st?.isDirectory() && !st.isSymbolicLink();
+        });
+      if (!safe) return null;
+      const dbPath = path.join(path.dirname(repo), "state.db");
+      if (!fs.lstatSync(dbPath, { throwIfNoEntry: false })?.isFile()) return null;
+      ledger = new DatabaseSync(dbPath, { readOnly: true });
+      const row = ledger.prepare("SELECT v FROM kv WHERE k = 'state'").get();
+      if (!row?.v) return null;
+      return JSON.parse(row.v);
+    } catch {
+      return null;
+    } finally {
+      ledger?.close();
+    }
+  }
+
+  findStoredTurnRepo(turn, snapshotRepos) {
+    for (const repo of this.inspectStoredRepoCandidates(turn.cwd, snapshotRepos)) {
+      const state = this.readVerifiedLedgerState(repo);
+      if (
+        state &&
+        state.project_id === turn.project_id &&
+        Array.isArray(state.nodes) &&
+        state.nodes.some((n) => n.id === turn.node_id && n.sha === turn.sha)
+      ) {
+        return repo;
+      }
+    }
+    return null;
+  }
+
+  findStoredNodeRepo(cwdPath, nodeId, sha, snapshotRepos) {
+    if (!cwdPath || !sha) return null;
+    for (const repo of this.inspectStoredRepoCandidates(cwdPath, snapshotRepos)) {
+      const state = this.readVerifiedLedgerState(repo);
+      if (
+        state &&
+        Array.isArray(state.nodes) &&
+        state.nodes.some((n) => (!nodeId || n.id === nodeId) && n.sha === sha)
+      ) {
+        return repo;
+      }
+    }
+    return null;
+  }
+
+  resolveTurnSnapshotRepo(turn, currentSnapHome = null) {
+    const snapshotRepos = this.cas.listSnapshotRepos();
+    let sawConflictingOwner = false;
+    for (const repo of this.inspectStoredRepoCandidates(turn.cwd, snapshotRepos)) {
+      const state = this.readVerifiedLedgerState(repo);
+      if (!state || !Array.isArray(state.nodes)) continue;
+      if (state.nodes.some((n) => n.id === turn.node_id && n.sha === turn.sha)) {
+        if (state.project_id === turn.project_id) {
+          if (this.cas.verifyCommitTree(turn.sha, repo, { readOnly: true }).ok) {
+            return repo;
+          }
+        } else {
+          sawConflictingOwner = true;
+        }
+      }
+    }
+    if (sawConflictingOwner) return null;
+    const currentShadow = this.findShadowGitInSnapHome(currentSnapHome);
+    if (this.cas.verifyCommitTree(turn.sha, currentShadow, { readOnly: true }).ok) {
+      return currentShadow || this.cas.gitDir;
+    }
+    return null;
+  }
+
+  exportDetachedTurnSnapshot({
+    saved,
+    sourceRoot,
+    sourceSnapHome = null,
+    targetDir,
+    targetExistedBefore = false,
+    exportOptions = {},
+  }) {
+    if (!targetDir || !path.isAbsolute(targetDir)) {
+      throw new Error("ERR_TARGET_INVALID 目标目录必须是绝对路径");
+    }
+    const target = path.resolve(targetDir);
+    if (target === path.parse(target).root || target === os.homedir()) {
+      throw new Error("ERR_TARGET_INVALID 不能导出到根目录或用户主目录");
+    }
+    const relFromRoot = path.relative(sourceRoot, target);
+    if (
+      relFromRoot === "" ||
+      (!relFromRoot.startsWith(".." + path.sep) &&
+        relFromRoot !== ".." &&
+        !path.isAbsolute(relFromRoot))
+    ) {
+      throw new Error("ERR_TARGET_INSIDE_SOURCE 目标目录不能在原项目目录内部");
+    }
+    const relToRoot = path.relative(target, sourceRoot);
+    if (
+      !relToRoot.startsWith(".." + path.sep) &&
+      relToRoot !== ".." &&
+      !path.isAbsolute(relToRoot)
+    ) {
+      throw new Error("ERR_TARGET_CONTAINS_SOURCE 目标目录不能包含原项目目录");
+    }
+    if (fs.existsSync(target)) {
+      const st = fs.lstatSync(target);
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        throw new Error("ERR_TARGET_NOT_DIR 目标路径不是普通目录");
+      }
+      if (fs.readdirSync(target).length > 0) {
+        throw new Error("ERR_TARGET_NOT_EMPTY 目标目录已存在且非空");
+      }
+    }
+
+    const repo = this.resolveTurnSnapshotRepo(saved, sourceSnapHome);
+    if (!repo) {
+      throw new Error("ERR_SNAPSHOT_UNCERTAIN 该轮文件快照不可用，请重新预览");
+    }
+
+    const rawFiles = this.cas.readCommitFiles(saved.sha, repo);
+    const ignored = projectIgnore(sourceRoot);
+    const skipped = [];
+    const entriesToWrite = [];
+    for (const f of rawFiles) {
+      if (ignored(f.path)) {
+        skipped.push(f.path);
+        continue;
+      }
+      entriesToWrite.push(f);
+    }
+
+    if (!fs.existsSync(target)) {
+      fs.mkdirSync(target, { recursive: true });
+    }
+    const tmpJournal = newExportJournal(target);
+    const failTx = { targetDir: target };
+    exportJournals.set(failTx, tmpJournal);
+    const written = [];
+    try {
+      for (const f of entriesToWrite) {
+        checkExportRoot(target, tmpJournal);
+        const dest = checkedFile(target, f.path, true, tmpJournal.dirs);
+        let stat;
+        if (exportOptions.tryClone?.(f.path, dest, f.oid)) {
+          stat = fs.lstatSync(dest, { bigint: true });
+          tmpJournal.files.set(f.path, { id: fileId(stat), hash: f.oid });
+        } else {
+          const fd = fs.openSync(dest, "wx");
+          try {
+            stat = fs.fstatSync(fd, { bigint: true });
+            const item = { id: fileId(stat), hash: f.oid };
+            tmpJournal.files.set(f.path, item);
+            try {
+              fs.writeFileSync(fd, f.bytes);
+              fs.fsyncSync(fd);
+            } catch (writeErr) {
+              const size = fs.fstatSync(fd).size;
+              item.hash = gitBlobHash(f.bytes.subarray(0, size));
+              throw writeErr;
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+        exportOptions.onFile?.(f.path, f.oid, stat);
+        written.push(f.path);
+      }
+      exportJournals.delete(failTx);
+    } catch (err) {
+      this.cleanupFailedMaterialization(failTx, targetExistedBefore);
+      throw err;
+    }
+
+    return {
+      project_id: saved.project_id,
+      nodeId: saved.node_id,
+      sha: saved.sha,
+      mode: "snapshot",
+      files: written.sort(),
+      skipped,
+      targetDir: fs.realpathSync(target),
+    };
+  }
+
   /**
    * Full repository & chunk pool integrity check across turn snapshots, branches, and large manifests.
    */
@@ -4247,20 +4639,28 @@ export class BranchIndexStore {
     let checkedManifests = 0;
 
     const checkedShas = new Set();
-    const verifyShaOnce = (sha, snapHome, contextLabel) => {
+    let snapshotRepos;
+    const verifyShaOnce = (sha, snapHome, contextLabel, turn = null) => {
       if (!sha || checkedShas.has(sha)) return;
       checkedShas.add(sha);
       checkedCommits += 1;
       const shadowGit = this.findShadowGitInSnapHome(snapHome);
-      const res = this.cas.verifyCommitTree(sha, shadowGit);
+      let res = this.cas.verifyCommitTree(sha, shadowGit);
+      if (!res.ok && turn) {
+        snapshotRepos ??= this.cas.listSnapshotRepos();
+        const storedRepo = this.findStoredTurnRepo(turn, snapshotRepos);
+        if (storedRepo && storedRepo !== shadowGit) {
+          res = this.cas.verifyCommitTree(sha, storedRepo, { readOnly: true });
+        }
+      }
       if (!res.ok) {
         issues.push({ kind: "git-snapshot", label: contextLabel, sha, error: res.error });
       }
     };
 
-    for (const s of this.db.prepare("SELECT session_id, seq, cwd, sha FROM turn_snapshots").all()) {
+    for (const s of this.db.prepare("SELECT session_id, seq, cwd, sha, project_id, node_id FROM turn_snapshots").all()) {
       const snapHome = fs.existsSync(s.cwd) ? this.snapshotHomeFor(s.cwd) : null;
-      verifyShaOnce(s.sha, snapHome, `turn_snapshot:${s.session_id}#${s.seq}`);
+      verifyShaOnce(s.sha, snapHome, `turn_snapshot:${s.session_id}#${s.seq}`, s);
     }
 
     for (const b of this.forkRows()) {
@@ -4281,6 +4681,87 @@ export class BranchIndexStore {
       checkedManifests += 1;
       try {
         this.largeCas.restoreToFd(mHash, null);
+      } catch (err) {
+        issues.push({
+          kind: "large-manifest",
+          manifestHash: mHash,
+          error: err?.message || String(err),
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      healthy: issues.length === 0,
+      checkedCommits,
+      checkedManifests,
+      staleCacheEntries,
+      issues,
+    };
+  }
+
+  /**
+   * Non-blocking async repository & large-chunk integrity check for HTTP `/dsh-forktrace/health`,
+   * keeping DeepSeek Harness's main event loop responsive even across multi-GiB snapshot pools.
+   */
+  async checkHealthAsync() {
+    const issues = this.repairTransactions().map((op) => ({
+      kind: "cherry-pick",
+      label: op.txId,
+      error: "合回或撤销中断，需核对原目录和保留的备份文件 " + op.sourceCwd,
+    }));
+    let checkedCommits = 0;
+    let checkedManifests = 0;
+
+    const checkedShas = new Set();
+    let snapshotRepos;
+    const verifyShaOnce = async (sha, snapHome, contextLabel, turn = null) => {
+      if (!sha || checkedShas.has(sha)) return;
+      checkedShas.add(sha);
+      checkedCommits += 1;
+      const shadowGit = this.findShadowGitInSnapHome(snapHome);
+      let res = await this.cas.verifyCommitTreeAsync(sha, shadowGit);
+      if (!res.ok && turn) {
+        snapshotRepos ??= this.cas.listSnapshotRepos();
+        const storedRepo = this.findStoredTurnRepo(turn, snapshotRepos);
+        if (storedRepo && storedRepo !== shadowGit) {
+          res = await this.cas.verifyCommitTreeAsync(sha, storedRepo, { readOnly: true });
+        }
+      }
+      if (!res.ok) {
+        issues.push({ kind: "git-snapshot", label: contextLabel, sha, error: res.error });
+      }
+    };
+
+    for (const s of this.db
+      .prepare("SELECT session_id, seq, cwd, sha, project_id, node_id FROM turn_snapshots")
+      .all()) {
+      const snapHome = fs.existsSync(s.cwd) ? this.snapshotHomeFor(s.cwd) : null;
+      await verifyShaOnce(s.sha, snapHome, `turn_snapshot:${s.session_id}#${s.seq}`, s);
+    }
+
+    for (const b of this.forkRows()) {
+      if (b.status === "needs_repair") {
+        issues.push({
+          kind: "branch",
+          label: b.branch_name,
+          error: b.repair_reason || "分支需要人工核对",
+        });
+      }
+      if (b.base_sha) await verifyShaOnce(b.base_sha, b.child_snap_home, `branch_base:${b.branch_name}`);
+      if (b.frozen_sha) await verifyShaOnce(b.frozen_sha, b.child_snap_home, `branch_frozen:${b.branch_name}`);
+      if (b.last_coherent_sha) {
+        await verifyShaOnce(b.last_coherent_sha, b.child_snap_home, `branch_coherent:${b.branch_name}`);
+      }
+    }
+
+    const manifests = this.durableLargeManifests();
+    const staleCacheEntries = this.inspectLargeCache(manifests).stale.map((row) => row.rel_path);
+
+    for (const mHash of manifests) {
+      checkedManifests += 1;
+      try {
+        await this.largeCas.restoreToHandleAsync(mHash, null);
       } catch (err) {
         issues.push({
           kind: "large-manifest",

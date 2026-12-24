@@ -336,6 +336,27 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
       return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
     }
 
+    function formatShortTime(ts) {
+      const num = Number(ts || 0);
+      if (!Number.isFinite(num) || num <= 0) return "";
+      try {
+        const d = new Date(num);
+        const pad = (v) => String(v).padStart(2, "0");
+        return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      } catch {
+        return "";
+      }
+    }
+
+    function shortDirLabel(dirPath) {
+      const raw = String(dirPath || "").trim();
+      if (!raw) return "";
+      const sep = raw.includes("\\") ? "\\" : "/";
+      const parts = raw.split(/[\\/]/).filter(Boolean);
+      if (parts.length <= 2) return raw;
+      return parts.slice(-2).join(sep);
+    }
+
     function apiUrl(p) {
       try {
         if (typeof p !== "string" || !p.startsWith("/") || p.startsWith("//")) return p;
@@ -526,6 +547,7 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
       // Storage report state
       const [storage, setStorage] = React.useState(null);
       const [showBrokenBranches, setShowBrokenBranches] = React.useState(false);
+      const [prunePreview, setPrunePreview] = React.useState(null);
 
       React.useEffect(() => {
         const listener = (next) => setState({ ...next });
@@ -591,6 +613,7 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
       const loadStorage = React.useCallback(async () => {
         setBusy(true);
         setError("");
+        setPrunePreview(null);
         try {
           const data = await apiJson("/dsh-forktrace/storage");
           setStorage(data);
@@ -763,6 +786,8 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
           }
           if (lg.recompressedChunks > 0) {
             lgParts.push(`冷块重压缩 ${lg.recompressedChunks} 块省 ${formatBytes(lg.recompressedSavedBytes)}`);
+          } else if (lg.skippedColdChunks > 0) {
+            lgParts.push(`已跳过 ${lg.skippedColdChunks} 个已压缩冷块`);
           }
           const lgMsg = lgParts.length ? `；大文件分块池：${lgParts.join("，")}` : "；大文件分块池无孤立分块";
           setNotice(gitMsg + lgMsg);
@@ -798,18 +823,24 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
         }
       };
 
-      const onResolveRepairTx = async (txId) => {
+      const onResolveRepairTx = async (txId, action = "acknowledge") => {
         if (!txId || busy) return;
         setBusy(true);
         setError("");
         setNotice("");
         try {
-          await apiJson("/dsh-forktrace/cherry-pick/resolve", {
+          const res = await apiJson("/dsh-forktrace/cherry-pick/resolve", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ txId }),
+            body: JSON.stringify({ txId, action }),
           });
-          setNotice(`已确认并清除中断事务提示（${txId}）`);
+          if (action === "restore_originals") {
+            setNotice(
+              `已自动恢复 ${res.restoredPaths?.length || 0} 个原路径文件并清理 ${res.cleanedArtifacts?.length || 0} 个暂存文件（${txId}）`,
+            );
+          } else {
+            setNotice(`已确认并清除中断事务提示（${txId}）`);
+          }
           await loadStorage();
         } catch (err) {
           setError(err?.message || String(err));
@@ -818,7 +849,31 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
         }
       };
 
-      const onPruneBrokenBranches = async () => {
+      const onRequestPrunePreview = async () => {
+        if (busy) return;
+        setBusy(true);
+        setError("");
+        setNotice("");
+        try {
+          const res = await apiJson("/dsh-forktrace/branches/prune", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ dryRun: true }),
+          });
+          if (!res.candidates?.length) {
+            setNotice("当前没有可清理的失效分支记录");
+            setPrunePreview(null);
+          } else {
+            setPrunePreview(res);
+          }
+        } catch (err) {
+          setError(err?.message || String(err));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const onConfirmPruneBrokenBranches = async () => {
         setBusy(true);
         setError("");
         setNotice("");
@@ -828,6 +883,7 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ dryRun: false }),
           });
+          setPrunePreview(null);
           setNotice(
             `已清理 ${res.removedCount} 条失效分支索引记录（对话历史与共享池引用快照均已安全保留）`,
           );
@@ -888,7 +944,23 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
         }
       };
 
-      const hasPickCandidate = Boolean(pickTargetId);
+      const pickCandidates = (() => {
+        const seenIds = new Set();
+        const list = [];
+        for (const row of [info?.origin, ...(info?.existingForks || [])]) {
+          if (
+            row?.child_session_id &&
+            !row.issue &&
+            row.snapshot_mode !== "memory-only" &&
+            !seenIds.has(row.child_session_id)
+          ) {
+            seenIds.add(row.child_session_id);
+            list.push(row);
+          }
+        }
+        return list;
+      })();
+      const hasPickCandidate = Boolean(pickTargetId || pickCandidates.length > 0);
 
       const dialog = h(
         "div",
@@ -1209,6 +1281,39 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
                           h(
                             "div",
                             { className: "ft-dsh-meta" },
+                            pickCandidates.length > 1
+                              ? h(
+                                  "div",
+                                  { style: { marginBottom: 8 } },
+                                  h(
+                                    "label",
+                                    { className: "ft-dsh-label" },
+                                    `切换要挑回的分支（本会话共 ${pickCandidates.length} 个可用分支）`,
+                                  ),
+                                  h(
+                                    "select",
+                                    {
+                                      className: "ft-dsh-input",
+                                      disabled: busy,
+                                      value: pickData.childSessionId || pickTargetId,
+                                      onChange: (e) => {
+                                        const nextId = e.target.value;
+                                        setPickTargetId(nextId);
+                                        loadCherryPick(nextId);
+                                      },
+                                    },
+                                    ...pickCandidates.map((c) =>
+                                      h(
+                                        "option",
+                                        { key: c.child_session_id, value: c.child_session_id },
+                                        `${c.branch_name} · 第 ${c.parent_turn ?? "?"} 轮${
+                                          c.status === "frozen" ? "（已归档）" : ""
+                                        }${c.created_at ? " · " + formatShortTime(c.created_at) : ""}`,
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              : null,
                             h(
                               "div",
                               null,
@@ -1423,11 +1528,35 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
                 null,
                 storage
                   ? (() => {
-                      const healthyBranches = (storage.branches || []).filter((b) => !b.issue);
-                      const brokenBranches = [
+                      const isCurrentSessionBranch = (b) =>
+                        Boolean(
+                          state.sessionId &&
+                            (b.parent_session_id === state.sessionId ||
+                              b.child_session_id === state.sessionId),
+                        );
+                      const sortCurrentFirst = (arr) =>
+                        [...arr].sort((a, b) => {
+                          const ca = isCurrentSessionBranch(a) ? 1 : 0;
+                          const cb = isCurrentSessionBranch(b) ? 1 : 0;
+                          if (ca !== cb) return cb - ca;
+                          return Number(b.created_at || 0) - Number(a.created_at || 0);
+                        });
+                      const healthyBranches = sortCurrentFirst(
+                        (storage.branches || []).filter((b) => !b.issue),
+                      );
+                      const brokenBranches = sortCurrentFirst([
                         ...(storage.branches || []).filter((b) => Boolean(b.issue)),
                         ...(storage.supersededBranches || []),
-                      ];
+                      ]);
+                      const formatBranchMeta = (b) => {
+                        const parts = [];
+                        if (b.parent_turn != null) parts.push(`源自第 ${b.parent_turn} 轮`);
+                        const t = formatShortTime(b.created_at);
+                        if (t) parts.push(t);
+                        const dirShort = shortDirLabel(b.target_cwd);
+                        if (dirShort && b.snapshot_mode !== "memory-only") parts.push(dirShort);
+                        return parts.join(" · ");
+                      };
                       return h(
                         React.Fragment,
                         null,
@@ -1450,9 +1579,8 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
                               { style: { flex: "1 1 320px" } },
                               "分支「" +
                                 op.branchName +
-                                "」合回或撤销中断。请先备份 " +
+                                "」合回或撤销中断。目录：" +
                                 op.sourceCwd +
-                                "，再核对并移走/清理 .ft-orig-* 备份和 .ft-pick-* 暂存文件" +
                                 (Array.isArray(op.artifacts) && op.artifacts.length > 0
                                   ? "（" +
                                     op.artifacts
@@ -1469,14 +1597,31 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
                                 op.txId,
                             ),
                             h(
-                              "button",
-                              {
-                                type: "button",
-                                className: "ft-dsh-btn ft-dsh-btn-sm",
-                                disabled: busy,
-                                onClick: () => onResolveRepairTx(op.txId),
-                              },
-                              "已核对并清除提示",
+                              "div",
+                              { className: "ft-dsh-row-actions" },
+                              Array.isArray(op.artifacts) &&
+                                op.artifacts.some((a) => a.backupFile || a.stageFile)
+                                ? h(
+                                    "button",
+                                    {
+                                      type: "button",
+                                      className: "ft-dsh-btn ft-dsh-btn-sm ft-dsh-btn-primary",
+                                      disabled: busy,
+                                      onClick: () => onResolveRepairTx(op.txId, "restore_originals"),
+                                    },
+                                    "一键恢复原文件并清理暂存",
+                                  )
+                                : null,
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "ft-dsh-btn ft-dsh-btn-sm",
+                                  disabled: busy,
+                                  onClick: () => onResolveRepairTx(op.txId, "acknowledge"),
+                                },
+                                "已手动核对，清除提示",
+                              ),
                             ),
                           )
                         ),
@@ -1596,15 +1741,33 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
                               ...healthyBranches.map((b) =>
                                 h(
                                   "div",
-                                  { key: b.child_session_id, className: "ft-dsh-row" },
+                                  {
+                                    key: b.child_session_id,
+                                    className: "ft-dsh-row",
+                                    title: b.target_cwd || "",
+                                  },
                                   h(
                                     "div",
                                     null,
-                                    h("strong", null, b.branch_name),
+                                    h(
+                                      "div",
+                                      { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
+                                      h("strong", null, b.branch_name),
+                                      isCurrentSessionBranch(b)
+                                        ? h(
+                                            "span",
+                                            {
+                                              className: "ft-dsh-badge ft-dsh-badge-info",
+                                              style: { marginTop: 0, padding: "1px 6px", fontSize: 10.5 },
+                                            },
+                                            "当前对话",
+                                          )
+                                        : null,
+                                    ),
                                     h(
                                       "div",
                                       { className: "ft-dsh-hint" },
-                                      b.snapshot_mode === "memory-only"
+                                      (b.snapshot_mode === "memory-only"
                                         ? "仅记忆分叉"
                                         : b.status === "frozen"
                                           ? `已归档（省下 ${formatBytes(b.frozen_reclaimed_bytes)}${
@@ -1612,7 +1775,8 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
                                                 ? ` · 目录残留 ${formatBytes(b.frozenResidualBytes)}`
                                                 : ""
                                             }）· 仍可挑回代码`
-                                          : `活跃 · 占用 ${formatBytes(b.currentDiskBytes)}`,
+                                          : `活跃 · 占用 ${formatBytes(b.currentDiskBytes)}`) +
+                                        (formatBranchMeta(b) ? ` · ${formatBranchMeta(b)}` : ""),
                                     ),
                                   ),
                                   h(
@@ -1691,11 +1855,48 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
                                     type: "button",
                                     className: "ft-dsh-btn ft-dsh-btn-sm",
                                     disabled: busy,
-                                    onClick: onPruneBrokenBranches,
+                                    onClick: onRequestPrunePreview,
                                   },
                                   "清理失效记录",
                                 ),
                               ),
+                              prunePreview && prunePreview.candidates?.length
+                                ? h(
+                                    "div",
+                                    { className: "ft-dsh-banner", style: { marginBottom: 8 } },
+                                    h(
+                                      "span",
+                                      { style: { flex: "1 1 280px" } },
+                                      `确认移除 ${prunePreview.candidates.length} 条失效分支索引？（其中 ${
+                                        prunePreview.candidates.filter((c) => c.canRebuildFromSnapshot).length
+                                      } 条仍可从快照重建；不会删除对话记录与共享池快照）`,
+                                    ),
+                                    h(
+                                      "div",
+                                      { className: "ft-dsh-row-actions" },
+                                      h(
+                                        "button",
+                                        {
+                                          type: "button",
+                                          className: "ft-dsh-btn ft-dsh-btn-sm ft-dsh-btn-primary",
+                                          disabled: busy,
+                                          onClick: onConfirmPruneBrokenBranches,
+                                        },
+                                        "确认清理",
+                                      ),
+                                      h(
+                                        "button",
+                                        {
+                                          type: "button",
+                                          className: "ft-dsh-btn ft-dsh-btn-sm",
+                                          disabled: busy,
+                                          onClick: () => setPrunePreview(null),
+                                        },
+                                        "取消",
+                                      ),
+                                    ),
+                                  )
+                                : null,
                               h(
                                 "div",
                                 { className: "ft-dsh-hint", style: { marginBottom: 6 } },
@@ -1708,21 +1909,41 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
                                     ...brokenBranches.map((b) =>
                                       h(
                                         "div",
-                                        { key: b.child_session_id, className: "ft-dsh-row" },
+                                        {
+                                          key: b.child_session_id,
+                                          className: "ft-dsh-row",
+                                          title: b.target_cwd || "",
+                                        },
                                         h(
                                           "div",
                                           null,
-                                          h("strong", null, b.branch_name),
+                                          h(
+                                            "div",
+                                            { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
+                                            h("strong", null, b.branch_name),
+                                            isCurrentSessionBranch(b)
+                                              ? h(
+                                                  "span",
+                                                  {
+                                                    className: "ft-dsh-badge ft-dsh-badge-info",
+                                                    style: { marginTop: 0, padding: "1px 6px", fontSize: 10.5 },
+                                                  },
+                                                  "当前对话",
+                                                )
+                                              : null,
+                                          ),
                                           h(
                                             "div",
                                             { className: "ft-dsh-hint" },
-                                            b.issue || "历史记录 · 目录已由新分支使用",
+                                            (b.issue || "历史记录 · 目录已由新分支使用") +
+                                              (formatBranchMeta(b) ? ` · ${formatBranchMeta(b)}` : ""),
                                           ),
                                         ),
                                         h(
                                           "div",
                                           { className: "ft-dsh-row-actions" },
-                                          (b.frozen_sha || b.base_sha) && b.snapshot_mode !== "memory-only"
+                                          (b.can_rebuild || b.frozen_sha || b.last_coherent_sha || b.base_sha) &&
+                                            b.snapshot_mode !== "memory-only"
                                             ? h(
                                                 "button",
                                                 {
@@ -1833,7 +2054,7 @@ body[data-ds-dark-theme] .ft-dsh-diff { background: rgba(0, 0, 0, .32); }
     function PluginInfoCard({ view } = {}) {
       ensureStyle();
       if (view === "summary") {
-        return h("span", null, "ForkTrace · DeepSeek Harness 对话与文件分支 · v0.4.8");
+        return h("span", null, "ForkTrace · DeepSeek Harness 对话与文件分支 · v0.4.9");
       }
       return h(
         "div",

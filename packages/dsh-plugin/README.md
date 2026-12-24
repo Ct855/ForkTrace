@@ -2,7 +2,7 @@
 
 ForkTrace 是 **DeepSeek Harness 专用插件**。点击 AI 回复下方的 **「分支+文件」**，就能从那一轮继续对话，在独立目录里修改文件，再把选中的改动带回原项目。
 
-[下载 v0.4.8 插件 ZIP](https://github.com/Ct855/ForkTrace/releases/download/v0.4.8/ForkTrace-DSH-v0.4.8.zip) · [版本与校验文件](https://github.com/Ct855/ForkTrace/releases/latest)
+[下载 v0.4.9 插件 ZIP](https://github.com/Ct855/ForkTrace/releases/download/v0.4.9/ForkTrace-DSH-v0.4.9.zip) · [版本与校验文件](https://github.com/Ct855/ForkTrace/releases/latest)
 
 ## 安装或升级
 

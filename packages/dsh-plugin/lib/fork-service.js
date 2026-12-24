@@ -322,11 +322,22 @@ export async function inspectForkPoint(
     const snapshotLarge = snapshot
       ? store.getLargeTurnSnapshots(sessionId, snapshot.seq)
       : [];
-    const suggestedBranchName = sanitizeBranchName(`turn-${point.turn}`);
+    const existingForks = store.listForksForSession(sessionId);
+    const takenNames = new Set(
+      existingForks
+        .filter((f) => !f.superseded && !f.issue)
+        .map((f) => String(f.branch_name || "").toLowerCase()),
+    );
+    const baseBranchName = sanitizeBranchName(`turn-${point.turn}`);
+    let suggestedBranchName = baseBranchName;
+    let nameSuffix = 2;
+    while (takenNames.has(suggestedBranchName.toLowerCase())) {
+      suggestedBranchName = sanitizeBranchName(`${baseBranchName}-${nameSuffix}`);
+      nameSuffix += 1;
+    }
     const suggestedTargetDir = canCopyFiles
       ? suggestBranchTargetDir(cwd, suggestedBranchName)
       : "";
-    const existingForks = store.listForksForSession(sessionId);
     const origin = store.getForkOrigin(sessionId);
 
     return {
@@ -554,7 +565,7 @@ export async function executeForkBranch(
 
     let childAgent = null;
     if (agents && typeof agents.createFromData === "function") {
-      childAgent = await agents.createFromData(childData, {
+      const handle = await agents.createFromData(childData, {
         mode: "create",
         agentOptions: {
           ...(modelSelection?.provider ? { provider: modelSelection.provider } : {}),
@@ -562,6 +573,8 @@ export async function executeForkBranch(
         },
         ...(setup ? { setup } : {}),
       });
+      // DSH 0.3 returns AgentHandle. Some hosts expose the Agent directly.
+      childAgent = handle?.agent ?? handle;
     } else {
       throw new Error("ERR_AGENTS_UNAVAILABLE 无法访问 ctx.agents.createFromData");
     }
@@ -589,26 +602,29 @@ export async function executeForkBranch(
     const branchTitle =
       String(title || "").trim() || `[分支:${safeBranch}] ${parentTitle}`.slice(0, 80);
     const sessionTitleSvc = getService(ctx, "sessionTitle");
+    const childSession = childAgent?.session ?? getService(ctx, "sessions")?.get?.(childId);
     let renamed = false;
-    if (sessionTitleSvc && typeof sessionTitleSvc.rename === "function" && childAgent?.session) {
+    if (childSession && typeof sessionTitleSvc?.rename === "function") {
       try {
-        sessionTitleSvc.rename(childAgent.session, branchTitle);
+        await sessionTitleSvc.rename(childSession, branchTitle);
         renamed = true;
       } catch {
-        /* fallback below */
+        // The child already exists. Preserve it even if the title service fails.
       }
     }
-    if (!renamed) {
+    if (!renamed && typeof childSession?.append === "function") {
       try {
-        childAgent?.session?.append?.("session/title", {
+        await childSession.append("session/title", {
           title: branchTitle,
           messageSeqs: [],
           source: { kind: "user" },
         });
+        renamed = true;
       } catch {
-        /* title projection schema optional */
+        /* report the partial success below */
       }
     }
+    if (!renamed) ctx.logger?.warn?.("[forktrace-dsh-plugin] 分支已创建，但未能设置会话标题");
 
     // Attach to matching workspace in DSH sidebar
     let workspaceId = null;
@@ -683,7 +699,8 @@ export async function executeForkBranch(
       childSessionId: childId,
       workspaceId,
       branchName: safeBranch,
-      title: branchTitle,
+      title: renamed ? branchTitle : null,
+      titleApplied: renamed,
       boundarySeq: point.boundarySeq,
       turn: point.turn,
       sourceCwd,

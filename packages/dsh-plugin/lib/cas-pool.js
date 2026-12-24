@@ -36,11 +36,12 @@ function runGit(gitDir, args) {
   return r.stdout;
 }
 
-function runGitAsync(gitDir, args) {
+function runGitAsync(gitDir, args, input = null) {
   return new Promise((resolve, reject) => {
+    const hasInput = input !== null && input !== undefined;
     const child = spawn("git", ["-c", "gc.auto=0", "-c", "core.longpaths=true", ...args], {
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"],
       env: gitEnv(gitDir),
     });
     const out = [];
@@ -48,6 +49,10 @@ function runGitAsync(gitDir, args) {
     child.stdout.on("data", (d) => out.push(d));
     child.stderr.on("data", (d) => err.push(d));
     child.on("error", reject);
+    if (hasInput) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(input);
+    }
     child.on("close", (code) => {
       if (code !== 0) {
         reject(new Error(`git ${args[0]} failed: ${Buffer.concat(err).toString("utf8").slice(0, 300)}`));
@@ -162,8 +167,40 @@ export class SharedCasPool {
     }
   }
 
+  removeWritable(targetPath) {
+    try {
+      const st = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+      if (!st) return;
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        for (const entry of fs.readdirSync(targetPath)) {
+          this.removeWritable(path.join(targetPath, entry));
+        }
+      } else if (!st.isSymbolicLink()) {
+        try {
+          fs.chmodSync(targetPath, 0o600);
+        } catch {
+          /* ignore */
+        }
+      }
+      fs.rmSync(targetPath, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  cleanupStalePackBackups() {
+    try {
+      for (const entry of fs.readdirSync(this.home, { withFileTypes: true })) {
+        if (!entry.name.startsWith(".ft-pack-bak-") || entry.isSymbolicLink()) continue;
+        this.removeWritable(path.join(this.home, entry.name));
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
   /**
-   * Find all shadow.git repos under `<home>/s/` and legacy `<home>/dsh-snapshots/`.
+   * Find all shadow.git repos under `<home>/s/` and legacy `<home>/{dsh-snapshots,workspaces,w}/`.
    */
   listSnapshotRepos() {
     const repos = [];
@@ -185,7 +222,7 @@ export class SharedCasPool {
         }
       }
     };
-    for (const sub of ["s", "dsh-snapshots"]) {
+    for (const sub of ["s", "dsh-snapshots", "workspaces", "w"]) {
       const root = path.join(this.home, sub);
       if (fs.existsSync(root)) walk(root, 0);
     }
@@ -221,13 +258,13 @@ export class SharedCasPool {
    * Synchronously verify that a commit SHA, its root tree, and every referenced blob
    * exist and are readable in shadowGitDir / shared CAS pool.
    */
-  verifyCommitTree(sha, shadowGitDir = null) {
-    this.ensureInit();
+  verifyCommitTree(sha, shadowGitDir = null, { readOnly = false } = {}) {
+    if (!readOnly) this.ensureInit();
     if (!sha || !/^[0-9a-f]{40}$/i.test(sha)) {
       return { ok: false, error: "无效的快照 SHA" };
     }
     const targetGit = shadowGitDir && fs.existsSync(shadowGitDir) ? shadowGitDir : this.gitDir;
-    if (targetGit !== this.gitDir) {
+    if (!readOnly && targetGit !== this.gitDir) {
       try {
         this.linkRepo(targetGit);
       } catch {
@@ -260,6 +297,56 @@ export class SharedCasPool {
           return { ok: false, error: "无法校验 Git 对象完整性" };
         }
         const lines = check.stdout.toString("utf8").split(/\r?\n/).filter(Boolean);
+        if (lines.length !== oids.length || lines.some((l) => l.endsWith(" missing"))) {
+          return { ok: false, error: "快照中存在缺失的 Git 对象" };
+        }
+      }
+      return { ok: true, blobCount: oids.length, blobs };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
+
+  /**
+   * Non-blocking async equivalent of `verifyCommitTree` so health checks and branch freezes
+   * do not block DeepSeek Harness's main Node.js event loop.
+   */
+  async verifyCommitTreeAsync(sha, shadowGitDir = null, { readOnly = false } = {}) {
+    if (!readOnly) this.ensureInit();
+    if (!sha || !/^[0-9a-f]{40}$/i.test(sha)) {
+      return { ok: false, error: "无效的快照 SHA" };
+    }
+    const targetGit = shadowGitDir && fs.existsSync(shadowGitDir) ? shadowGitDir : this.gitDir;
+    if (!readOnly && targetGit !== this.gitDir) {
+      try {
+        this.linkRepo(targetGit);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      const treeOut = await runGitAsync(targetGit, ["ls-tree", "-r", "-z", sha]);
+      const entries = treeOut.toString("utf8").split("\0").filter(Boolean);
+      const oids = [];
+      const blobs = [];
+      for (const entry of entries) {
+        const tabIdx = entry.indexOf("\t");
+        if (tabIdx < 0) continue;
+        const parts = entry.slice(0, tabIdx).trim().split(/\s+/);
+        const oid = parts[2];
+        if (oid && /^[0-9a-f]{40}$/i.test(oid)) {
+          oids.push(oid);
+          blobs.push([entry.slice(tabIdx + 1), oid]);
+        }
+      }
+      if (oids.length > 0) {
+        let checkOut;
+        try {
+          checkOut = await runGitAsync(targetGit, ["cat-file", "--batch-check"], oids.join("\n") + "\n");
+        } catch {
+          return { ok: false, error: "无法校验 Git 对象完整性" };
+        }
+        const lines = checkOut.toString("utf8").split(/\r?\n/).filter(Boolean);
         if (lines.length !== oids.length || lines.some((l) => l.endsWith(" missing"))) {
           return { ok: false, error: "快照中存在缺失的 Git 对象" };
         }
@@ -368,6 +455,7 @@ export class SharedCasPool {
    */
   compactAll() {
     this.ensureInit();
+    this.cleanupStalePackBackups();
     const repos = this.listSnapshotRepos();
     const beforeBytes =
       measureDirBytes(this.gitDir) +
@@ -485,7 +573,13 @@ export class SharedCasPool {
       const casAfterRepack = measureDirBytes(this.gitDir);
       if (backupPackDir && casAfterRepack > casBeforeRepack) {
         for (const f of fs.readdirSync(packDir)) {
-          fs.rmSync(path.join(packDir, f), { force: true });
+          const fp = path.join(packDir, f);
+          try {
+            fs.chmodSync(fp, 0o600);
+          } catch {
+            /* ignore */
+          }
+          fs.rmSync(fp, { force: true });
         }
         for (const f of fs.readdirSync(backupPackDir)) {
           fs.copyFileSync(path.join(backupPackDir, f), path.join(packDir, f));
@@ -494,11 +588,7 @@ export class SharedCasPool {
       }
     } finally {
       if (backupPackDir) {
-        try {
-          fs.rmSync(backupPackDir, { recursive: true, force: true });
-        } catch {
-          /* ignore */
-        }
+        this.removeWritable(backupPackDir);
       }
     }
 
@@ -512,6 +602,190 @@ export class SharedCasPool {
         this.linkRepo(repoDir);
         runGit(repoDir, ["repack", "-a", "-d", "-l", "-q"]);
         runGit(repoDir, ["prune-packed", "-q"]);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const afterBytes =
+      measureDirBytes(this.gitDir) +
+      repos.reduce((sum, r) => sum + measureDirBytes(r), 0);
+    const deltaBytes = afterBytes - beforeBytes;
+    const netSavedBytes = beforeBytes - afterBytes;
+    const grewBytes = Math.max(0, deltaBytes);
+    const savedBytes = Math.max(0, netSavedBytes);
+    const savedPercent =
+      beforeBytes > 0 ? Math.round((savedBytes / beforeBytes) * 10000) / 100 : 0;
+    const netPercent =
+      beforeBytes > 0 ? Math.round((netSavedBytes / beforeBytes) * 10000) / 100 : 0;
+
+    return {
+      ok: true,
+      skipped: false,
+      rolledBackRepack,
+      reposCompacted,
+      beforeBytes,
+      afterBytes,
+      deltaBytes,
+      netSavedBytes,
+      grewBytes,
+      savedBytes,
+      savedPercent,
+      netPercent,
+    };
+  }
+
+  /**
+   * Non-blocking async equivalent of `compactAll()` using `runGitAsync` so HTTP `/compact`
+   * does not stall DeepSeek Harness's main event loop during Git fetch / repack.
+   */
+  async compactAllAsync() {
+    this.ensureInit();
+    this.cleanupStalePackBackups();
+    const repos = this.listSnapshotRepos();
+    const beforeBytes =
+      measureDirBytes(this.gitDir) +
+      repos.reduce((sum, r) => sum + measureDirBytes(r), 0);
+
+    let looseBefore = this.countLooseObjects(this.gitDir);
+    let multiPackSubRepo = false;
+    for (const r of repos) {
+      looseBefore += this.countLooseObjects(r);
+      if (this.countPackFiles(r) > 1) multiPackSubRepo = true;
+    }
+    const casPacksBefore = this.countPackFiles(this.gitDir);
+
+    let refsAllSynced = true;
+    if (looseBefore === 0 && casPacksBefore <= 1 && !multiPackSubRepo) {
+      for (const r of repos) {
+        try {
+          const tag = repoTag(r);
+          const subRefs = (
+            await runGitAsync(r, [
+              "for-each-ref",
+              "--format=%(refname:lstrip=2)=%(objectname)",
+              "refs/forktrace",
+            ])
+          )
+            .toString("utf8")
+            .trim();
+          const casRefs = (
+            await runGitAsync(this.gitDir, [
+              "for-each-ref",
+              "--format=%(refname:lstrip=3)=%(objectname)",
+              `refs/cas/${tag}`,
+            ])
+          )
+            .toString("utf8")
+            .trim();
+          if (subRefs !== casRefs) {
+            refsAllSynced = false;
+            break;
+          }
+        } catch {
+          /* ignore uninitialized repo */
+        }
+      }
+    } else {
+      refsAllSynced = false;
+    }
+
+    if (looseBefore === 0 && casPacksBefore <= 1 && !multiPackSubRepo && refsAllSynced) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: "already-compact",
+        rolledBackRepack: false,
+        reposCompacted: repos.length,
+        beforeBytes,
+        afterBytes: beforeBytes,
+        deltaBytes: 0,
+        netSavedBytes: 0,
+        grewBytes: 0,
+        savedBytes: 0,
+        savedPercent: 0,
+        netPercent: 0,
+      };
+    }
+
+    let reposCompacted = 0;
+    for (const repoDir of repos) {
+      try {
+        this.linkRepo(repoDir);
+        const refPrefix = "refs/cas/" + repoTag(repoDir);
+        await runGitAsync(this.gitDir, [
+          "fetch",
+          "--no-tags",
+          "--no-write-fetch-head",
+          "--quiet",
+          repoDir,
+          `+refs/forktrace/*:${refPrefix}/*`,
+        ]);
+        reposCompacted += 1;
+      } catch {
+        /* empty or uninitialized repo */
+      }
+    }
+
+    const casLooseNow = this.countLooseObjects(this.gitDir);
+    const packDir = path.join(this.gitDir, "objects", "pack");
+    const canRollbackCasPack = casLooseNow === 0 && fs.existsSync(packDir);
+    const backupPackDir = canRollbackCasPack
+      ? path.join(this.home, `.ft-pack-bak-${randomUUID()}`)
+      : null;
+    let rolledBackRepack = false;
+
+    try {
+      if (backupPackDir) {
+        fs.mkdirSync(backupPackDir, { recursive: true, mode: 0o700 });
+        for (const f of fs.readdirSync(packDir)) {
+          fs.copyFileSync(path.join(packDir, f), path.join(backupPackDir, f));
+        }
+      }
+      const casBeforeRepack = measureDirBytes(this.gitDir);
+      try {
+        await runGitAsync(this.gitDir, [
+          "repack",
+          "-a",
+          "-d",
+          "-q",
+          "-f",
+          "--window=50",
+          "--depth=10",
+        ]);
+      } catch {
+        /* empty pool */
+      }
+      const casAfterRepack = measureDirBytes(this.gitDir);
+      if (backupPackDir && casAfterRepack > casBeforeRepack) {
+        for (const f of fs.readdirSync(packDir)) {
+          const fp = path.join(packDir, f);
+          try {
+            fs.chmodSync(fp, 0o600);
+          } catch {
+            /* ignore */
+          }
+          fs.rmSync(fp, { force: true });
+        }
+        for (const f of fs.readdirSync(backupPackDir)) {
+          fs.copyFileSync(path.join(backupPackDir, f), path.join(packDir, f));
+        }
+        rolledBackRepack = true;
+      }
+    } finally {
+      if (backupPackDir) {
+        this.removeWritable(backupPackDir);
+      }
+    }
+
+    for (const repoDir of repos) {
+      if (this.countLooseObjects(repoDir) === 0 && this.countPackFiles(repoDir) === 0) {
+        continue;
+      }
+      try {
+        this.linkRepo(repoDir);
+        await runGitAsync(repoDir, ["repack", "-a", "-d", "-l", "-q"]);
+        await runGitAsync(repoDir, ["prune-packed", "-q"]);
       } catch {
         /* ignore */
       }

@@ -837,10 +837,10 @@ describe("forktrace-dsh-plugin 1 GB streaming FastCDC large files", () => {
     applyDshPlugin(host.ctx, { enabled: true, autoSnapshotOnTurnEnd: true, home });
 
     try {
-      // Status reports v0.4.8 and 1 GB hard cap
+      // Status reports v0.4.9 and 1 GB hard cap
       const statusRes = await host.callRoute("GET", "/dsh-forktrace/status");
       expect(statusRes.status).toBe(200);
-      expect(statusRes.body.version).toBe("0.4.8");
+      expect(statusRes.body.version).toBe("0.4.9");
       expect(statusRes.body.maxFileSizeBytes).toBe(1024 * 1024 * 1024);
 
       // Turn 1: snapshot captures both notes.txt and 6.5 MB dataset.bin (v1)
@@ -3479,4 +3479,467 @@ describe("v0.4.7 cross-process maintenance and stable manifests", () => {
       expect(store.compactPool().largeGc.reason).toBe("unreadable-manifest");
     } finally { store.close(); }
   }, 30000);
+});
+
+describe("DSH desktop branch titles and historical snapshot health", () => {
+  it("unwraps the DSH AgentHandle and renames the actual live session", async () => {
+    const root = mkTemp("ft-handle-");
+    const project = path.join(root, "project");
+    const target = path.join(root, "branch");
+    fs.mkdirSync(project);
+    fs.writeFileSync(path.join(project, "app.txt"), "v1");
+    const host = createMockHost("main", project);
+    const create = host.ctx.agents.createFromData;
+    host.ctx.agents.createFromData = async (...args: any[]) => ({
+      agent: await create(...args),
+      dispose: vi.fn(),
+    });
+    const rename = vi.fn(async (session: any, title: string) => {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      host.renamedTitles.push({ sessionId: session.id, title });
+    });
+    host.ctx.sessionTitle.rename = rename;
+    applyDshPlugin(host.ctx, { home: path.join(root, "home"), autoSnapshotOnTurnEnd: false });
+    try {
+      host.sessionObj.append("turn/start", { turn: 1 });
+      host.sessionObj.append("assistant/message", { id: "a1", content: "OK" });
+      host.sessionObj.append("turn/end", { turn: 1 });
+      const title = "[分支:turn-1] 分支回溯实测";
+      const res = await host.callRoute("POST", "/dsh-forktrace/fork", {
+        sessionId: "main", messageId: "a1", branchName: "turn-1", copyFiles: true, targetDir: target, title,
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.titleApplied).toBe(true);
+      expect(rename).toHaveBeenCalledWith(host.createdAgents[0].session, title);
+      expect(host.renamedTitles).toEqual([{ sessionId: res.body.childSessionId, title }]);
+      expect(host.wdMoves).toEqual([{ sessionId: res.body.childSessionId, cwd: fs.realpathSync(target) }]);
+      expect(host.createdAgents[0].session.appended).toHaveLength(0);
+    } finally { host.dispose(); }
+  });
+
+  it("falls back to a user title event after asynchronous rename failure", async () => {
+    const root = mkTemp("ft-title-event-");
+    const host = createMockHost("main", root);
+    host.ctx.sessionTitle.rename = async () => { throw Error("title service offline"); };
+    applyDshPlugin(host.ctx, { home: path.join(root, "home"), autoSnapshotOnTurnEnd: false });
+    try {
+      host.sessionObj.append("turn/start", { turn: 1 });
+      host.sessionObj.append("assistant/message", { id: "a1", content: "OK" });
+      host.sessionObj.append("turn/end", { turn: 1 });
+      const res = await host.callRoute("POST", "/dsh-forktrace/fork", {
+        sessionId: "main", messageId: "a1", branchName: "alt", copyFiles: false,
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.titleApplied).toBe(true);
+      expect(host.createdAgents[0].session.appended).toEqual([{
+        type: "session/title",
+        data: { title: "[分支:alt] 重构登录流程", source: { kind: "user" }, messageSeqs: [] },
+      }]);
+    } finally { host.dispose(); }
+  });
+
+  it.each(["legacy", "current"])("checks %s ledgers after workspace removal without hiding damaged snapshots", async mode => {
+    const root = mkTemp("ft-detached-turn-");
+    const home = path.join(root, "home");
+    const project = path.join(root, "source");
+    fs.mkdirSync(project);
+    const cwd = fs.realpathSync(project);
+    const content = "unique-test-contents";
+    fs.writeFileSync(path.join(project, "data.txt"), content);
+    const store = new BranchIndexStore(home);
+    try {
+      const key = process.platform === "win32" ? cwd.toLowerCase() : cwd;
+      const digest = createHash("sha256").update(key).digest("hex");
+      if (mode === "legacy") fs.mkdirSync(path.join(home, "workspaces", digest), { recursive: true });
+      const { ft } = await store.openForkTrace(cwd, mode === "legacy" ? home : undefined);
+      const repo = path.join(ft.storage, "shadow.git");
+      try {
+        const node = ft.init();
+        store.db.prepare(`INSERT INTO turn_snapshots
+          (session_id,seq,turn,cwd,project_id,node_id,sha,label,created_at)
+          VALUES ('parent',1,1,?,?,?,?,?,?)`)
+          .run(cwd, ft.identity().project_id, node.id, node.sha, "initial", Date.now());
+      } finally { ft.close(); }
+      fs.renameSync(project, path.join(root, "moved"));
+      expect(store.checkHealth()).toMatchObject({ healthy: true, checkedCommits: 1 });
+      expect(fs.existsSync(project)).toBe(false);
+      fs.mkdirSync(project);
+      expect(store.checkHealth().healthy).toBe(true);
+      const blob = createHash("sha1").update("blob " + content.length + "\0" + content).digest("hex");
+      const file = path.join(repo, "objects", blob.slice(0, 2), blob.slice(2));
+      fs.renameSync(file, file + ".missing");
+      expect(store.checkHealth()).toMatchObject({ healthy: false, issues: [{ kind: "git-snapshot" }] });
+      fs.renameSync(file + ".missing", file);
+      store.db.prepare("UPDATE turn_snapshots SET project_id='wrong-project'").run();
+      expect(store.checkHealth().healthy).toBe(false);
+    } finally { store.close(); }
+  });
+
+  it.each(["legacy", "current"])("exports historical turn snapshots after %s workspace deletion and recreation", async mode => {
+    const root = mkTemp("ft-recreated-export-");
+    const home = path.join(root, "home");
+    const project = path.join(root, "source");
+    fs.mkdirSync(project, { recursive: true });
+    const cwd = fs.realpathSync(project);
+    fs.writeFileSync(path.join(project, "app.txt"), "VERSION=1");
+    const largeV1 = Buffer.alloc(16_384, 0x31);
+    fs.writeFileSync(path.join(project, "weights.bin"), largeV1);
+
+    const store = new BranchIndexStore(home, {
+      largeMinBytes: 8192,
+      minChunk: 2048,
+      avgChunk: 4096,
+      maxChunk: 8192,
+    });
+    try {
+      let nodeId: string;
+      if (mode === "legacy") {
+        const key = process.platform === "win32" ? cwd.toLowerCase() : cwd;
+        const digest = createHash("sha256").update(key).digest("hex");
+        fs.mkdirSync(path.join(home, "workspaces", digest), { recursive: true });
+        const { ft } = await store.openForkTrace(cwd, home);
+        try {
+          const node = ft.init();
+          nodeId = node.id;
+          store.db
+            .prepare(
+              `INSERT INTO turn_snapshots
+                (session_id,seq,turn,message_id,cwd,project_id,node_id,sha,label,created_at)
+               VALUES ('parent',20,1,'m1',?,?,?,?,?,?)`,
+            )
+            .run(cwd, ft.identity().project_id, node.id, node.sha, "turn-1", Date.now());
+        } finally {
+          ft.close();
+        }
+      } else {
+        const snap = await store.captureTurnSnapshot({
+          sessionId: "parent",
+          seq: 20,
+          turn: 1,
+          messageId: "m1",
+          cwd,
+        });
+        nodeId = snap.nodeId;
+      }
+
+      // Delete original folder and recreate at the exact same path with new NTFS identity & new content
+      fs.rmSync(project, { recursive: true, force: true });
+      fs.mkdirSync(project, { recursive: true });
+      fs.writeFileSync(path.join(project, "app.txt"), "VERSION=2-RECREATED");
+      fs.writeFileSync(path.join(project, "bad.txt"), "UNWANTED");
+
+      expect(store.checkHealth().healthy).toBe(true);
+
+      const branchDir = path.join(root, "branch-t1");
+      const out = await store.materializeBranchFiles({
+        sourceCwd: project,
+        sourceNodeId: nodeId,
+        sourceTurnSeq: 20,
+        targetDir: branchDir,
+        branchName: "turn-1",
+        parentSessionId: "parent",
+        parentTurn: 1,
+      });
+      expect(fs.readFileSync(path.join(out.targetDir, "app.txt"), "utf8")).toBe("VERSION=1");
+      expect(fs.existsSync(path.join(out.targetDir, "bad.txt"))).toBe(false);
+      expect(fs.readFileSync(path.join(out.targetDir, "weights.bin")).equals(largeV1)).toBe(true);
+
+      // Tampering project_id must still reject export even after workspace recreation
+      store.db.prepare("UPDATE turn_snapshots SET project_id = 'tampered-project' WHERE session_id = 'parent'").run();
+      await expect(
+        store.materializeBranchFiles({
+          sourceCwd: project,
+          sourceNodeId: nodeId,
+          sourceTurnSeq: 20,
+          targetDir: path.join(root, "branch-tampered"),
+          branchName: "tampered",
+          parentSessionId: "parent",
+          parentTurn: 1,
+        }),
+      ).rejects.toThrow(/ERR_SNAPSHOT_UNCERTAIN/);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rebuilds legacy workspaces/<digest> branches with null child_snap_home/base_sha and cleans read-only pack backups", async () => {
+    const root = mkTemp("ft-legacy-rebuild-");
+    const home = path.join(root, "home");
+    const branchCwd = path.join(root, "ft-dsh-test-forks", "turn-2");
+    fs.mkdirSync(branchCwd, { recursive: true });
+    const realBranchCwd = fs.realpathSync(branchCwd);
+    fs.writeFileSync(path.join(realBranchCwd, "note.txt"), "legacy-turn-2-ok");
+
+    const store = new BranchIndexStore(home);
+    try {
+      const key = process.platform === "win32" ? realBranchCwd.toLowerCase() : realBranchCwd;
+      const digest = createHash("sha256").update(key).digest("hex");
+      fs.mkdirSync(path.join(home, "workspaces", digest), { recursive: true });
+      const { ft } = await store.openForkTrace(realBranchCwd, home);
+      let node: any;
+      let projectId: string;
+      try {
+        node = ft.init();
+        projectId = ft.identity().project_id;
+      } finally {
+        ft.close();
+      }
+
+      const now = Date.now();
+      store.db
+        .prepare(
+          `INSERT INTO turn_snapshots
+            (session_id,seq,turn,cwd,project_id,node_id,sha,label,created_at)
+           VALUES ('child-legacy',64,2,?,?,?,?,?,?)`,
+        )
+        .run(realBranchCwd, projectId, node.id, node.sha, "turn-2", now);
+      store.db
+        .prepare(
+          `INSERT INTO branch_forks
+            (child_session_id,parent_session_id,parent_seq,parent_turn,branch_name,source_cwd,target_cwd,snapshot_mode,source_node_id,created_at,status)
+           VALUES ('child-legacy','parent-legacy',20,1,'turn-2',?,?, 'historical-snapshot','n0',?,'active')`,
+        )
+        .run(path.join(root, "ft-dsh-test"), realBranchCwd, now - 1000);
+
+      // Remove legacy branch directory from disk
+      fs.rmSync(realBranchCwd, { recursive: true, force: true });
+
+      const report = store.getStorageReport();
+      const broken = report.branches.find((b: any) => b.child_session_id === "child-legacy");
+      expect(broken?.can_rebuild).toBe(true);
+
+      const prunePreview = store.pruneBrokenForks({ dryRun: true });
+      expect(prunePreview.candidates).toEqual([
+        expect.objectContaining({
+          childSessionId: "child-legacy",
+          canRebuildFromSnapshot: true,
+        }),
+      ]);
+
+      // Rebuild BEFORE compaction directly from legacy workspaces/<digest>/shadow.git
+      const rebuiltDir = path.join(root, "rebuilt-before-compact");
+      const rebuilt = await store.rebuildBranchFromSnapshot("child-legacy", { targetDir: rebuiltDir });
+      expect(rebuilt.ok).toBe(true);
+      expect(fs.readFileSync(path.join(rebuilt.targetCwd, "note.txt"), "utf8")).toBe("legacy-turn-2-ok");
+
+      // Create a stale read-only .ft-pack-bak-* directory (simulating Windows Git 0o444 pack files)
+      const staleBak = path.join(home, ".ft-pack-bak-readonly-test");
+      fs.mkdirSync(staleBak, { recursive: true });
+      const roFile = path.join(staleBak, "pack-test.pack");
+      fs.writeFileSync(roFile, "readonly-pack");
+      fs.chmodSync(roFile, 0o444);
+
+      const compacted = store.compactPool();
+      expect(compacted.ok).toBe(true);
+      expect(fs.existsSync(staleBak)).toBe(false);
+      expect(store.cas.verifyCommitTree(node.sha, null, { readOnly: true }).ok).toBe(true);
+      expect(store.checkHealth().healthy).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe("async maintenance, cold-chunk skip index, one-click repair, and branch disambiguation", () => {
+  it("runs async health checks without sync chunk reads and skips already-cold chunks in O(1)", async () => {
+    const root = mkTemp("ft-cold-skip-");
+    const project = path.join(root, "project");
+    const home = path.join(root, "home");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "app.txt"), "hello-v1");
+    // Highly compressible payload so zstd level 6 shrinks chunks strictly > 32 bytes vs level 1
+    const compressible = Buffer.alloc(64 * 1024);
+    for (let i = 0; i < compressible.length; i += 1) {
+      compressible[i] = (i * 7 + ((i >> 7) & 15)) & 0x3f;
+    }
+    fs.writeFileSync(path.join(project, "model.bin"), compressible);
+
+    const host = createMockHost("main", project);
+    applyDshPlugin(host.ctx, {
+      home,
+      autoSnapshotOnTurnEnd: true,
+      largeMinBytes: 8192,
+      minChunk: 4096,
+      avgChunk: 8192,
+      maxChunk: 16384,
+    });
+
+    try {
+      host.sessionObj.append("turn/start", { turn: 1 });
+      host.sessionObj.append("assistant/message", { id: "a1", content: "ok" });
+      host.sessionObj.append("turn/end", { turn: 1 });
+
+      // Wait for turn/end background snapshot
+      await new Promise((r) => setTimeout(r, 250));
+
+      // 1st async compaction recompresses chunks to cold level 6
+      const c1 = await host.callRoute("POST", "/dsh-forktrace/compact");
+      expect(c1.status).toBe(200);
+      expect(c1.body.largeGc.skippedColdChunks).toBe(0);
+
+      // 2nd async compaction skips all already-cold chunks without reading any .bin chunk file!
+      const origReadFile = fs.promises.readFile;
+      let chunkReadsOnSecondCompact = 0;
+      const readFileSpy = vi.spyOn(fs.promises, "readFile").mockImplementation(async (p: any, ...rest: any[]) => {
+        if (typeof p === "string" && p.endsWith(".bin")) chunkReadsOnSecondCompact += 1;
+        return origReadFile(p, ...rest);
+      });
+      try {
+        const c2 = await host.callRoute("POST", "/dsh-forktrace/compact");
+        expect(c2.status).toBe(200);
+        expect(c2.body.largeGc.recompressedChunks).toBe(0);
+        expect(c2.body.largeGc.skippedColdChunks).toBeGreaterThan(0);
+        expect(chunkReadsOnSecondCompact).toBe(0);
+      } finally {
+        readFileSpy.mockRestore();
+      }
+
+      // Async health check route performs ZERO synchronous fs.readFileSync calls on .bin chunks
+      const origReadFileSync = fs.readFileSync;
+      let syncBinReads = 0;
+      const syncSpy = vi.spyOn(fs, "readFileSync").mockImplementation((p: any, ...rest: any[]) => {
+        if (typeof p === "string" && p.endsWith(".bin")) syncBinReads += 1;
+        return origReadFileSync(p, ...(rest as any));
+      });
+      try {
+        const h1 = await host.callRoute("GET", "/dsh-forktrace/health");
+        expect(h1.status).toBe(200);
+        expect(h1.body.healthy).toBe(true);
+        expect(h1.body.checkedManifests).toBe(1);
+        expect(syncBinReads).toBe(0);
+      } finally {
+        syncSpy.mockRestore();
+      }
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it("supports one-click restore_originals on needs_repair transactions and blocks conflicting edits", async () => {
+    const root = mkTemp("ft-oneclick-repair-");
+    const project = path.join(root, "project");
+    const home = path.join(root, "home");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "a.txt"), "orig-a");
+    fs.writeFileSync(path.join(project, "b.txt"), "orig-b");
+
+    const host = createMockHost("main", project);
+    applyDshPlugin(host.ctx, { home, autoSnapshotOnTurnEnd: false });
+    const store = new BranchIndexStore(home);
+    try {
+      const tx1 = "cp-repair-1";
+      const bakA = path.join(project, `.ft-orig-${tx1}-0`);
+      const pickA = path.join(project, `.ft-pick-${tx1}-0`);
+      const pickB = path.join(project, `.ft-pick-${tx1}-1`);
+
+      // Simulate interrupted swap: a.txt moved to .ft-orig-* (with external edit!) and dest missing; b.txt intact with leftover .ft-pick-*
+      fs.unlinkSync(path.join(project, "a.txt"));
+      fs.writeFileSync(bakA, "external-user-edit-a");
+      fs.writeFileSync(pickA, "branch-a");
+      fs.writeFileSync(pickB, "branch-b");
+
+      store.db
+        .prepare(
+          `INSERT INTO cherry_pick_ops
+            (tx_id, child_session_id, branch_name, source_cwd, status, items_json, created_dirs_json, created_at)
+           VALUES (?, 'c1', 'fix-1', ?, 'needs_repair', ?, '[]', ?)`,
+        )
+        .run(
+          tx1,
+          fs.realpathSync(project),
+          JSON.stringify([
+            { path: "a.txt", destPath: path.join(project, "a.txt"), backupTmpPath: bakA, stageTmpPath: pickA },
+            { path: "b.txt", destPath: path.join(project, "b.txt"), backupTmpPath: null, stageTmpPath: pickB },
+          ]),
+          Date.now(),
+        );
+
+      // Default acknowledge still refuses while artifacts exist
+      const blocked = await host.callRoute("POST", "/dsh-forktrace/cherry-pick/resolve", { txId: tx1 });
+      expect(blocked.status).toBe(400);
+      expect(blocked.body.error).toContain("ERR_ARTIFACTS_REMAIN");
+
+      // One-click restore_originals restores external edit back to a.txt and cleans both .ft-pick-* stage files
+      const repaired = await host.callRoute("POST", "/dsh-forktrace/cherry-pick/resolve", {
+        txId: tx1,
+        action: "restore_originals",
+      });
+      expect(repaired.status).toBe(200);
+      expect(repaired.body.restoredPaths).toEqual(["a.txt"]);
+      expect(fs.readFileSync(path.join(project, "a.txt"), "utf8")).toBe("external-user-edit-a");
+      expect(fs.readFileSync(path.join(project, "b.txt"), "utf8")).toBe("orig-b");
+      expect(fs.existsSync(bakA)).toBe(false);
+      expect(fs.existsSync(pickA)).toBe(false);
+      expect(fs.existsSync(pickB)).toBe(false);
+
+      // If BOTH dest and .ft-orig-* exist with different bytes, restore_originals MUST refuse without overwriting either!
+      const tx2 = "cp-repair-conflict";
+      const bakConflict = path.join(project, `.ft-orig-${tx2}-0`);
+      fs.writeFileSync(bakConflict, "version-in-backup");
+      fs.writeFileSync(path.join(project, "a.txt"), "different-version-at-dest");
+      store.db
+        .prepare(
+          `INSERT INTO cherry_pick_ops
+            (tx_id, child_session_id, branch_name, source_cwd, status, items_json, created_dirs_json, created_at)
+           VALUES (?, 'c1', 'fix-1', ?, 'needs_repair', ?, '[]', ?)`,
+        )
+        .run(
+          tx2,
+          fs.realpathSync(project),
+          JSON.stringify([
+            { path: "a.txt", destPath: path.join(project, "a.txt"), backupTmpPath: bakConflict, stageTmpPath: null },
+          ]),
+          Date.now(),
+        );
+
+      const conflictRes = await host.callRoute("POST", "/dsh-forktrace/cherry-pick/resolve", {
+        txId: tx2,
+        action: "restore_originals",
+      });
+      expect(conflictRes.status).toBe(400);
+      expect(conflictRes.body.error).toContain("ERR_REPAIR_CONFLICT");
+      expect(fs.readFileSync(path.join(project, "a.txt"), "utf8")).toBe("different-version-at-dest");
+      expect(fs.readFileSync(bakConflict, "utf8")).toBe("version-in-backup");
+    } finally {
+      store.close();
+      host.dispose();
+    }
+  });
+
+  it("auto-deduplicates suggestedBranchName across multiple forks of the same turn", async () => {
+    const root = mkTemp("ft-dedup-name-");
+    const project = path.join(root, "project");
+    const home = path.join(root, "home");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "index.txt"), "v1");
+
+    const host = createMockHost("main", project);
+    applyDshPlugin(host.ctx, { home, autoSnapshotOnTurnEnd: true });
+    try {
+      host.sessionObj.append("turn/start", { turn: 1 });
+      host.sessionObj.append("assistant/message", { id: "a1", content: "done" });
+      host.sessionObj.append("turn/end", { turn: 1 });
+      await new Promise((r) => setTimeout(r, 200));
+
+      const i1 = await host.callRoute("GET", "/dsh-forktrace/inspect?sessionId=main&messageId=a1");
+      expect(i1.status).toBe(200);
+      expect(i1.body.suggestedBranchName).toBe("turn-1");
+
+      const f1 = await host.callRoute("POST", "/dsh-forktrace/fork", {
+        sessionId: "main",
+        messageId: "a1",
+        branchName: i1.body.suggestedBranchName,
+        copyFiles: true,
+        targetDir: i1.body.suggestedTargetDir,
+      });
+      expect(f1.status).toBe(200);
+
+      const i2 = await host.callRoute("GET", "/dsh-forktrace/inspect?sessionId=main&messageId=a1");
+      expect(i2.status).toBe(200);
+      expect(i2.body.suggestedBranchName).toBe("turn-1-2");
+      expect(path.basename(i2.body.suggestedTargetDir)).toBe("turn-1-2");
+    } finally {
+      host.dispose();
+    }
+  });
 });

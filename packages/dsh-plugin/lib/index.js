@@ -228,7 +228,7 @@ export function apply(ctx, config = {}) {
           sendJson(response, 200, {
             ok: true,
             plugin: name,
-            version: "0.4.8",
+            version: "0.4.9",
             autoSnapshot,
             home: store.home,
             maxFileSizeBytes: store.largeCas.maxBytes,
@@ -532,7 +532,8 @@ export function apply(ctx, config = {}) {
           try {
             const body = await readJsonBody(request);
             const txId = String(body?.txId || "").trim();
-            sendJson(response, 200, store.resolveRepairTransaction(txId));
+            const action = body?.action ? String(body.action).trim() : "acknowledge";
+            sendJson(response, 200, store.resolveRepairTransaction(txId, { action }));
           } catch (err) {
             sendJson(response, 400, { ok: false, error: err?.message || String(err) });
           }
@@ -602,7 +603,7 @@ export function apply(ctx, config = {}) {
             return;
           }
           try {
-            sendJson(response, 200, store.checkHealth());
+            sendJson(response, 200, await store.checkHealthAsync());
           } catch (err) {
             sendJson(response, 400, { ok: false, error: err?.message || String(err) });
           }

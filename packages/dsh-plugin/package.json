@@ -1,6 +1,6 @@
 {
   "name": "forktrace-dsh-plugin",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "DeepSeek Harness 专用插件。在 AI 回复下分叉对话与工作区文件，支持按轮次回溯、归档、挑回修改及撤销。",
   "type": "module",
   "main": "lib/index.js",
